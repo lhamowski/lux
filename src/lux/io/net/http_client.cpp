@@ -177,7 +177,8 @@ public:
     impl(const lux::net::base::hostname_endpoint& destination,
          const lux::net::base::http_client_config& config,
          lux::net::base::socket_factory& socket_factory)
-        : socket_{socket_factory.create_tcp_socket(create_tcp_config(config), *this)},
+        : socket_factory_{socket_factory},
+          tcp_config_{create_tcp_config(config)},
           destination_{destination},
           parser_{*this}
     {
@@ -187,7 +188,9 @@ public:
          const lux::net::base::http_client_config& config,
          lux::net::base::socket_factory& socket_factory,
          lux::net::base::ssl_context& ssl_context)
-        : socket_{socket_factory.create_ssl_tcp_socket(create_tcp_config(config), ssl_context, *this)},
+        : socket_factory_{socket_factory},
+          ssl_context_{&ssl_context},
+          tcp_config_{create_tcp_config(config)},
           destination_{destination},
           parser_{*this}
     {
@@ -211,7 +214,6 @@ private:
 public:
     void request(const lux::net::base::http_request& request, lux::net::base::http_client_handler_type handler)
     {
-        LUX_ASSERT(socket_, "Socket must be initialized");
         LUX_ASSERT(handler, "Handler must be valid");
 
         // Enqueue request
@@ -232,8 +234,12 @@ private:
         current_request_ = lux::move(request_queue_.front());
         request_queue_.pop();
 
-        if (!socket_->is_connected())
+        if (!socket_ || !socket_->is_connected())
         {
+            // Each connection gets a fresh socket. The previous one may still be closing (an SSL shutdown waits for
+            // the peer's close_notify), and it finishes that on its own after being destroyed.
+            socket_ = create_socket();
+
             // Initiate connection - request will be sent in on_connected
             const auto connect_error = socket_->connect(destination_);
             if (connect_error)
@@ -241,7 +247,11 @@ private:
                 // Connection error - notify callback and process next
                 notify_current_request_error(connect_error);
                 current_request_.reset();
-                process_next_request();
+
+                if (!request_queue_.empty())
+                {
+                    process_next_request();
+                }
             }
         }
         else
@@ -249,6 +259,14 @@ private:
             // Socket already connected - send immediately
             send_current_request();
         }
+    }
+
+    lux::net::base::tcp_socket_ptr create_socket()
+    {
+        auto socket = ssl_context_ ? socket_factory_.create_ssl_tcp_socket(tcp_config_, *ssl_context_, *this)
+                                   : socket_factory_.create_tcp_socket(tcp_config_, *this);
+        LUX_ASSERT(socket, "Socket factory must create a socket");
+        return socket;
     }
 
     void send_current_request()
@@ -398,6 +416,9 @@ private:
     }
 
 private:
+    lux::net::base::socket_factory& socket_factory_;
+    lux::net::base::ssl_context* ssl_context_{nullptr};
+    const lux::net::base::tcp_socket_config tcp_config_;
     lux::net::base::tcp_socket_ptr socket_{nullptr};
     lux::net::base::hostname_endpoint destination_;
 

@@ -54,6 +54,7 @@ if(LUX_ENABLE_IO)
         io/net/mocks/socket_factory_mock.hpp
         io/net/mocks/tcp_acceptor_mock.hpp
         io/net/mocks/tcp_inbound_socket_mock.hpp
+        io/net/mocks/tcp_socket_mock.hpp
 
         io/time/retry_executor_test.cpp
         io/time/interval_timer_test.cpp

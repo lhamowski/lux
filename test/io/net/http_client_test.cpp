@@ -1,5 +1,6 @@
 ﻿#include "test_case.hpp"
 #include "io/net/test_utils.hpp"
+#include "io/net/mocks/socket_factory_mock.hpp"
 
 #include <lux/io/net/http_client.hpp>
 #include <lux/io/net/http_server_app.hpp>
@@ -16,6 +17,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,14 @@ lux::net::http_server_app_config create_default_http_server_app_config()
 lux::net::base::http_client_config create_default_http_client_config()
 {
     return lux::net::base::http_client_config{};
+}
+
+lux::net::base::http_request create_get_request(const std::string& target)
+{
+    lux::net::base::http_request request{};
+    request.set_method(lux::net::base::http_method::get);
+    request.set_target(target);
+    return request;
 }
 
 } // namespace
@@ -550,4 +560,76 @@ LUX_TEST_CASE("http_client", "sends HTTPS request successfully", "[io][net][http
     app.stop();
     io_context.restart();
     io_context.run_for(std::chrono::milliseconds{100});
+}
+
+LUX_TEST_CASE("http_client",
+              "reports synchronous connect error when no other request is queued",
+              "[io][net][http][client]")
+{
+    SECTION("Connect failing immediately fails the only request without touching the empty queue")
+    {
+        test::socket_factory_mock socket_factory{};
+        socket_factory.socket_connect_error_ = std::make_error_code(std::errc::network_unreachable);
+
+        const lux::net::base::hostname_endpoint destination{"localhost", 80};
+        lux::net::http_client client{destination, create_default_http_client_config(), socket_factory};
+
+        int result_calls{0};
+        std::optional<lux::net::base::http_request_result> result{};
+        client.request(create_get_request("/a"), [&](const lux::net::base::http_request_result& r) {
+            ++result_calls;
+            result = r;
+        });
+
+        REQUIRE(result.has_value());
+        CHECK(result_calls == 1);
+        CHECK_FALSE(result->has_value());
+        CHECK(result->error() == std::errc::network_unreachable);
+    }
+}
+
+LUX_TEST_CASE("http_client",
+              "opens new connection while previous connection is still closing",
+              "[io][net][http][client]")
+{
+    SECTION("Request sent during the shutdown of the previous connection connects a new socket")
+    {
+        test::socket_factory_mock socket_factory{};
+        const lux::net::base::hostname_endpoint destination{"localhost", 80};
+        lux::net::http_client client{destination, create_default_http_client_config(), socket_factory};
+
+        std::optional<lux::net::base::http_request_result> first_result{};
+        client.request(create_get_request("/a"),
+                       [&](const lux::net::base::http_request_result& r) { first_result = r; });
+
+        REQUIRE_FALSE(socket_factory.created_sockets_.empty());
+        test::tcp_socket_mock* const first_socket{socket_factory.created_sockets_.back()};
+        REQUIRE(first_socket->connect_call_count() == 1);
+
+        first_socket->simulate_connected();
+        REQUIRE(first_socket->sent_data().starts_with("GET /a HTTP/1.1"));
+
+        // The response leaves the queue empty, so the client starts closing the connection
+        first_socket->simulate_data_read("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        REQUIRE(first_result.has_value());
+        REQUIRE(first_result->has_value());
+        REQUIRE(first_socket->disconnect_call_count() == 1);
+        REQUIRE_FALSE(first_socket->is_connected());
+
+        const auto sockets_before_second_request = socket_factory.created_sockets_.size();
+
+        std::optional<lux::net::base::http_request_result> second_result{};
+        client.request(create_get_request("/b"),
+                       [&](const lux::net::base::http_request_result& r) {
+            second_result = r; });
+
+        // The first socket may be destroyed by now, so only the newly created one is inspected
+        CHECK_FALSE(second_result.has_value());
+        REQUIRE(socket_factory.created_sockets_.size() == sockets_before_second_request + 1);
+        test::tcp_socket_mock* const second_socket{socket_factory.created_sockets_.back()};
+        CHECK(second_socket->connect_call_count() == 1);
+
+        second_socket->simulate_connected();
+        CHECK(second_socket->sent_data().starts_with("GET /b HTTP/1.1"));
+    }
 }

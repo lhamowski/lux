@@ -10,6 +10,8 @@
 
 namespace lux::net {
 
+// Opens a new connection through socket_factory whenever a request finds no open connection, so socket_factory (and
+// ssl_context, for HTTPS) must outlive the client.
 class http_client : public lux::net::base::http_client
 {
 public:
