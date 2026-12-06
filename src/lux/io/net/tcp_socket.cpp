@@ -593,13 +593,13 @@ public:
 
     std::error_code close()
     {
-        state_ = state::disconnected;
-
-        if (is_connected())
+        if (is_connected() || is_disconnecting())
         {
             boost::system::error_code ignored_ec;
             socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ignored_ec);
         }
+
+        state_ = state::disconnected;
 
         boost::system::error_code ec{};
         socket_.close(ec);
