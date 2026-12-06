@@ -13,7 +13,6 @@ namespace lux {
  */
 [[nodiscard]] std::vector<std::byte> random_bytes(std::size_t count)
 {
-
     if (count == 0)
     {
         return {};
