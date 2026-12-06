@@ -182,3 +182,27 @@ LUX_TEST_CASE("process", "terminates running child process", "[io][proc]")
     CHECK(handler.exit_code != 0); // Terminated process should not have exit code 0
     CHECK_FALSE(proc.is_running());
 }
+
+LUX_TEST_CASE("process", "stops child and handler callbacks when process is destroyed", "[io][proc]")
+{
+    SECTION("Destroying a running process terminates the child and releases pending operations")
+    {
+        boost::asio::io_context io_ctx{};
+        test_process_handler handler{};
+
+        {
+            lux::proc::process proc{io_ctx.get_executor(), handler, test_helper_path};
+            REQUIRE(proc.start({"sleep", "10"}));
+
+            io_ctx.poll();
+            REQUIRE(proc.is_running());
+        }
+
+        // The child would sleep for 10 seconds, so running out of work sooner means it was terminated
+        io_ctx.run_for(std::chrono::seconds{5});
+
+        CHECK(io_ctx.stopped());
+        CHECK_FALSE(handler.exit_called);
+        CHECK(handler.errors.empty());
+    }
+}
