@@ -5,6 +5,7 @@
 #include <lux/io/net/base/socket_config.hpp>
 #include <lux/io/time/base/retry_policy.hpp>
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <span>
@@ -44,6 +45,12 @@ struct tcp_socket_config
      * This structure holds various buffer-related settings for the TCP socket.
      */
     lux::net::base::socket_buffer_config buffer{};
+
+    /**
+     * SSL only: how long to wait for the peer's close_notify after sending ours. When it expires, the connection is
+     * closed without it. on_disconnected is reported once the shutdown completes or times out.
+     */
+    std::chrono::milliseconds ssl_shutdown_timeout{5000};
 };
 
 class tcp_socket
@@ -142,6 +149,12 @@ struct tcp_inbound_socket_config
      * This structure holds various buffer-related settings for the TCP socket.
      */
     socket_buffer_config buffer{};
+
+    /**
+     * SSL only: how long to wait for the peer's close_notify after sending ours. When it expires, the connection is
+     * closed without it. on_disconnected is reported once the shutdown completes or times out.
+     */
+    std::chrono::milliseconds ssl_shutdown_timeout{5000};
 };
 
 class tcp_inbound_socket
@@ -169,10 +182,10 @@ public:
     virtual void read() = 0;
 
     /**
-    * Closes the TCP socket.
-    * @param send_pending If true, sends any pending data before closing.
-    * @return An error code indicating success or failure.
-    */
+     * Closes the TCP socket.
+     * @param send_pending If true, sends any pending data before closing.
+     * @return An error code indicating success or failure.
+     */
     virtual std::error_code disconnect(bool send_pending) = 0;
 
     /**

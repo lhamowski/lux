@@ -5,6 +5,7 @@
 #include <lux/io/net/base/endpoint.hpp>
 #include <lux/io/net/base/address_v4.hpp>
 #include <lux/io/time/timer_factory.hpp>
+#include <lux/support/move.hpp>
 
 #include <catch2/catch_all.hpp>
 
@@ -15,7 +16,9 @@
 #include <boost/asio/ssl.hpp>
 
 #include <vector>
+#include <array>
 #include <cstring>
+#include <optional>
 #include <thread>
 #include <chrono>
 #include <functional>
@@ -1079,4 +1082,165 @@ LUX_TEST_CASE("tcp_socket", "delivers whole queued payload to peer when disconne
 
     server_socket.close();
     acceptor.close();
+}
+
+namespace {
+
+// Accepts one TLS connection; when answer_close_notify is set, replies to the client's close_notify with its own
+class test_ssl_server
+{
+public:
+    test_ssl_server(boost::asio::io_context& io_context, const bool answer_close_notify)
+        : ssl_context_{lux::test::net::create_ssl_server_context()},
+          acceptor_{io_context, boost::asio::ip::tcp::endpoint{boost::asio::ip::make_address("127.0.0.1"), 0}},
+          socket_{io_context},
+          answer_close_notify_{answer_close_notify}
+    {
+        acceptor_.async_accept(socket_, [this](const boost::system::error_code& ec) {
+            if (ec)
+            {
+                return;
+            }
+
+            stream_.emplace(lux::move(socket_), ssl_context_);
+            stream_->async_handshake(boost::asio::ssl::stream_base::server,
+                                     [this](const boost::system::error_code& handshake_ec) {
+                                         if (!handshake_ec && answer_close_notify_)
+                                         {
+                                             wait_for_close_notify();
+                                         }
+                                     });
+        });
+    }
+
+    ~test_ssl_server()
+    {
+        boost::system::error_code ignored_ec{};
+        if (stream_)
+        {
+            stream_->lowest_layer().close(ignored_ec);
+        }
+        acceptor_.close(ignored_ec);
+    }
+
+public:
+    std::uint16_t port() const
+    {
+        return acceptor_.local_endpoint().port();
+    }
+
+private:
+    void wait_for_close_notify()
+    {
+        stream_->async_read_some(boost::asio::buffer(read_buffer_),
+                                 [this](const boost::system::error_code& ec, std::size_t) {
+                                     if (!ec)
+                                     {
+                                         wait_for_close_notify();
+                                         return;
+                                     }
+
+                                     // The client's close_notify ends the read, so answer it
+                                     stream_->async_shutdown([](const boost::system::error_code&) {});
+                                 });
+    }
+
+private:
+    boost::asio::ssl::context ssl_context_;
+    boost::asio::ip::tcp::acceptor acceptor_;
+    boost::asio::ip::tcp::socket socket_;
+    std::optional<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>> stream_{};
+    const bool answer_close_notify_;
+    std::array<char, 256> read_buffer_{};
+};
+
+void run_until(boost::asio::io_context& io_context,
+               const std::function<bool()>& predicate,
+               const std::chrono::milliseconds timeout)
+{
+    io_context.restart();
+    const auto start = std::chrono::steady_clock::now();
+    while (!predicate() && std::chrono::steady_clock::now() - start < timeout)
+    {
+        io_context.run_for(std::chrono::milliseconds{10});
+    }
+}
+
+} // namespace
+
+LUX_TEST_CASE("ssl_tcp_socket", "reports disconnect only after SSL shutdown completes", "[io][net][tcp][ssl]")
+{
+    SECTION("Disconnect is reported when the peer answers close_notify, so connect from on_disconnected succeeds")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_socket_handler handler{};
+        const auto config = create_default_config();
+        lux::time::timer_factory timer_factory{io_context.get_executor()};
+        auto client_ssl_ctx = lux::test::net::create_ssl_client_context();
+
+        test_ssl_server server{io_context, true};
+        lux::net::ssl_tcp_socket client_socket{io_context.get_executor(),
+                                               handler,
+                                               config,
+                                               timer_factory,
+                                               client_ssl_ctx};
+        const lux::net::base::endpoint endpoint{lux::net::base::localhost, server.port()};
+
+        REQUIRE_FALSE(client_socket.connect(endpoint));
+        run_until(io_context, [&] { return client_socket.is_connected(); }, std::chrono::seconds{2});
+        REQUIRE(client_socket.is_connected());
+
+        std::optional<std::error_code> connect_result{};
+        handler.on_disconnected_callback = [&](const std::error_code&, bool) {
+            connect_result = client_socket.connect(endpoint);
+        };
+
+        REQUIRE_FALSE(client_socket.disconnect(false));
+        CHECK_FALSE(client_socket.is_connected());
+        CHECK(handler.disconnected_calls.empty()); // The close_notify exchange is still in progress
+
+        run_until(io_context, [&] { return !handler.disconnected_calls.empty(); }, std::chrono::seconds{2});
+
+        REQUIRE(handler.disconnected_calls.size() == 1);
+        CHECK_FALSE(handler.disconnected_calls.front());
+        REQUIRE(connect_result.has_value());
+        CHECK_FALSE(*connect_result);
+    }
+}
+
+LUX_TEST_CASE("ssl_tcp_socket", "reports disconnect when peer never answers close_notify", "[io][net][tcp][ssl]")
+{
+    SECTION("Shutdown timeout closes the connection and reports the disconnect")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_socket_handler handler{};
+        auto config = create_default_config();
+        config.ssl_shutdown_timeout = std::chrono::milliseconds{200};
+        lux::time::timer_factory timer_factory{io_context.get_executor()};
+        auto client_ssl_ctx = lux::test::net::create_ssl_client_context();
+
+        test_ssl_server server{io_context, false};
+        lux::net::ssl_tcp_socket client_socket{io_context.get_executor(),
+                                               handler,
+                                               config,
+                                               timer_factory,
+                                               client_ssl_ctx};
+        const lux::net::base::endpoint endpoint{lux::net::base::localhost, server.port()};
+
+        REQUIRE_FALSE(client_socket.connect(endpoint));
+        run_until(io_context, [&] { return client_socket.is_connected(); }, std::chrono::seconds{2});
+        REQUIRE(client_socket.is_connected());
+
+        REQUIRE_FALSE(client_socket.disconnect(false));
+        CHECK(handler.disconnected_calls.empty());
+
+        const auto start = std::chrono::steady_clock::now();
+        run_until(io_context, [&] { return !handler.disconnected_calls.empty(); }, std::chrono::seconds{3});
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        REQUIRE(handler.disconnected_calls.size() == 1);
+        CHECK(elapsed >= std::chrono::milliseconds{150});
+        CHECK(elapsed < std::chrono::seconds{2});
+        CHECK_FALSE(client_socket.connect(endpoint)); // Disconnected, so it can connect again
+    }
 }

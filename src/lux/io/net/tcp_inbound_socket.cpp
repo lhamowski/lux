@@ -11,13 +11,16 @@
 
 #include <boost/asio/ssl/error.hpp>
 #include <boost/asio/ssl/stream.hpp>
+#include <boost/asio/steady_timer.hpp>
 
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <span>
 #include <system_error>
+#include <tuple>
 #include <vector>
 
 namespace lux::net {
@@ -31,6 +34,9 @@ public:
         disconnected,
         connected,
         disconnecting,
+        // SSL close_notify exchange in progress. on_disconnected is reported when it completes or times out; until then
+        // the socket ignores further disconnects and completions of earlier operations.
+        shutting_down,
     };
 
     state state_{state::disconnected};
@@ -48,6 +54,11 @@ public:
     bool is_disconnecting() const
     {
         return state_ == state::disconnecting;
+    }
+
+    bool is_shutting_down() const
+    {
+        return state_ == state::shutting_down;
     }
 
 public:
@@ -212,6 +223,7 @@ private:
         {
         case state::disconnected:
         case state::disconnecting:
+        case state::shutting_down:
             return {};
         case state::connected:
             if (pending_data_to_send_.empty())
@@ -228,20 +240,44 @@ private:
 
     std::error_code disconnect_immediately(const std::error_code& ec = {})
     {
-        if (is_disconnected())
+        if (is_disconnected() || is_shutting_down())
         {
-            return {}; // No error, already disconnected
+            return {}; // No error, already disconnected or the disconnect will be reported when the shutdown completes
         }
 
         const auto close_ec = close_socket();
 
+        if (is_shutting_down())
+        {
+            // The SSL shutdown is still in progress: report it from complete_shutdown()
+            pending_disconnect_ec_.emplace(ec);
+            return close_ec;
+        }
+
+        report_disconnect(ec);
+        return close_ec;
+    }
+
+    // Called by the derived class once the SSL shutdown has finished and the transport is closed
+    void complete_shutdown()
+    {
+        LUX_ASSERT(is_shutting_down(), "Shutdown must be in progress");
+        LUX_ASSERT(pending_disconnect_ec_.has_value(), "A shutdown always has a pending disconnect to report");
+
+        state_ = state::disconnected;
+
+        const auto ec = *pending_disconnect_ec_;
+        pending_disconnect_ec_.reset();
+        report_disconnect(ec);
+    }
+
+    void report_disconnect(const std::error_code& ec)
+    {
         if (handler_)
         {
             LUX_ASSERT(parent_, "TCP socket parent must not be null");
             handler_->on_disconnected(*parent_, ec);
         }
-
-        return close_ec;
     }
 
     void send_next_data()
@@ -350,6 +386,9 @@ private:
     arena_ptr memory_arena_;
     std::deque<arena_element> pending_data_to_send_;
     std::vector<std::byte> read_buffer_;
+
+private:
+    std::optional<std::error_code> pending_disconnect_ec_{};
 };
 
 class tcp_inbound_socket::impl : public base_tcp_inbound_socket<tcp_inbound_socket::impl>
@@ -455,7 +494,10 @@ public:
     impl(boost::asio::ssl::stream<boost::asio::ip::tcp::socket>&& stream,
          lux::net::base::tcp_inbound_socket& parent,
          const lux::net::base::tcp_inbound_socket_config& config)
-        : base_tcp_inbound_socket<ssl_tcp_inbound_socket::impl>(parent, config), stream_{lux::move(stream)}
+        : base_tcp_inbound_socket<ssl_tcp_inbound_socket::impl>(parent, config),
+          stream_{lux::move(stream)},
+          shutdown_timer_{stream_.get_executor()},
+          shutdown_timeout_{config.ssl_shutdown_timeout}
     {
         state_ = state::connected;
     }
@@ -474,30 +516,56 @@ public:
 public:
     std::error_code close()
     {
-        state_ = state::disconnecting;
+        state_ = state::shutting_down;
+
+        // Cancel the pending read first, otherwise it would compete with async_shutdown for the peer's close_notify
+        boost::system::error_code ignored_ec{};
+        stream_.next_layer().cancel(ignored_ec);
+
+        // A peer that never answers close_notify must not hold the shutdown (and on_disconnected) forever
+        shutdown_timer_.expires_after(shutdown_timeout_);
+        shutdown_timer_.async_wait([self = shared_from_base()](const boost::system::error_code& ec) {
+            if (ec != boost::asio::error::operation_aborted)
+            {
+                self->on_shutdown_timeout();
+            }
+        });
+
         stream_.async_shutdown([self = shared_from_base()](const auto& ec) { self->on_shutdowned(ec); });
         return {};
     }
 
 private:
+    void on_shutdown_timeout()
+    {
+        if (!is_shutting_down())
+        {
+            return;
+        }
+
+        // Closing the transport completes the pending async_shutdown with an error
+        boost::system::error_code ignored_ec;
+        stream_.next_layer().close(ignored_ec);
+    }
+
     void on_shutdowned(const boost::system::error_code& ec)
     {
-        state_ = state::disconnected;
+        // A peer closing the transport without close_notify completes the shutdown with `stream_truncated`, and a
+        // timeout with `operation_aborted`. Either way the connection is over, so the error is not reported.
+        std::ignore = ec;
+
+        shutdown_timer_.cancel();
 
         boost::system::error_code ignored_ec;
         stream_.next_layer().close(ignored_ec);
 
-        if (ec)
-        {
-            if (ec != boost::asio::ssl::error::stream_truncated)
-            {
-                // TODO: inform handler if needed
-            }
-        }
+        complete_shutdown();
     }
 
 private:
     boost::asio::ssl::stream<boost::asio::ip::tcp::socket> stream_;
+    boost::asio::steady_timer shutdown_timer_;
+    const std::chrono::milliseconds shutdown_timeout_;
 };
 
 ssl_tcp_inbound_socket::ssl_tcp_inbound_socket(boost::asio::ssl::stream<boost::asio::ip::tcp::socket>&& stream,

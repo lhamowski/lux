@@ -13,6 +13,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/error.hpp>
 #include <boost/asio/ssl/stream.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/connect.hpp>
 #include <boost/asio/write.hpp>
@@ -26,6 +27,7 @@
 #include <span>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -41,6 +43,9 @@ public:
         connected,
         disconnecting,
         connecting,
+        // SSL close_notify exchange in progress. on_disconnected is reported when it completes or times out; until then
+        // the socket ignores further disconnects and completions of earlier operations.
+        shutting_down,
     };
 
     state state_{state::disconnected};
@@ -63,6 +68,11 @@ public:
     bool is_connecting() const
     {
         return state_ == state::connecting;
+    }
+
+    bool is_shutting_down() const
+    {
+        return state_ == state::shutting_down;
     }
 
 public:
@@ -298,6 +308,7 @@ private:
         switch (state_)
         {
         case state::disconnected:
+        case state::shutting_down:
             return {}; // No error, already disconnected or disconnecting
         case state::connected:
             if (pending_data_to_send_.empty())
@@ -317,20 +328,67 @@ private:
 
     std::error_code disconnect_immediately(const std::error_code& ec = {}, bool will_reconnect = false)
     {
-        if (is_disconnected())
+        if (is_disconnected() || is_shutting_down())
         {
-            return {}; // No error, already disconnected
+            return {}; // No error, already disconnected or the disconnect will be reported when the shutdown completes
         }
 
         const auto close_ec = close_socket();
 
+        if (is_shutting_down())
+        {
+            // The SSL shutdown is still in progress, so the socket can't be reused yet: report it from
+            // complete_shutdown()
+            pending_disconnect_.emplace(ec, will_reconnect);
+            return close_ec;
+        }
+
+        report_disconnect(ec, will_reconnect);
+        return close_ec;
+    }
+
+    // Called by the derived class once the SSL shutdown has finished and the transport is closed
+    void complete_shutdown()
+    {
+        LUX_ASSERT(is_shutting_down(), "Shutdown must be in progress");
+        LUX_ASSERT(pending_disconnect_.has_value(), "A shutdown always has a pending disconnect to report");
+
+        state_ = state::disconnected;
+
+        const auto disconnect = *pending_disconnect_;
+        pending_disconnect_.reset();
+
+        // A manual disconnect during the shutdown may have cancelled the reconnect in the meantime
+        const bool will_reconnect = disconnect.will_reconnect && can_reconnect();
+        report_disconnect(disconnect.ec, will_reconnect);
+
+        if (will_reconnect)
+        {
+            retry_reconnect();
+        }
+    }
+
+    void report_disconnect(const std::error_code& ec, const bool will_reconnect)
+    {
         if (handler_)
         {
             LUX_ASSERT(parent_, "TCP socket parent must not be null");
             handler_->on_disconnected(*parent_, ec, will_reconnect);
         }
+    }
 
-        return close_ec;
+    bool can_reconnect() const
+    {
+        return reconnect_executor_.has_value() && !reconnect_executor_->is_retry_exhausted();
+    }
+
+    void retry_reconnect()
+    {
+        // The handler may have disconnected or connected manually from on_disconnected
+        if (can_reconnect() && is_disconnected())
+        {
+            reconnect_executor_->retry();
+        }
     }
 
     /**
@@ -340,16 +398,18 @@ private:
      */
     void handle_disconnect(const std::error_code& ec)
     {
-        const bool will_reconnect = reconnect_executor_.has_value() && !reconnect_executor_->is_retry_exhausted();
+        if (is_shutting_down())
+        {
+            return; // Errors from operations completing during the SSL shutdown don't start a new disconnect
+        }
+
+        const bool will_reconnect = can_reconnect();
         disconnect_immediately(ec, will_reconnect);
 
-        // we need to check again if we will reconnect, as the disconnect_immediately call may have cancelled the
-        // reconnect executor
-        const bool will_reconnect_after_callback = reconnect_executor_.has_value() &&
-                                                   !reconnect_executor_->is_retry_exhausted();
-        if (will_reconnect_after_callback)
+        // During an SSL shutdown the disconnect is reported, and the reconnect scheduled, by complete_shutdown()
+        if (will_reconnect && !is_shutting_down())
         {
-            reconnect_executor_->retry();
+            retry_reconnect();
         }
     }
 
@@ -562,6 +622,14 @@ private:
     std::vector<std::byte> read_buffer_;
 
 private:
+    struct pending_disconnect
+    {
+        std::error_code ec;
+        bool will_reconnect;
+    };
+    std::optional<pending_disconnect> pending_disconnect_{};
+
+private:
     lux::time::base::timer_factory& timer_factory_;
 };
 
@@ -712,7 +780,8 @@ public:
          lux::net::base::ssl_context& ssl_context)
         : base_tcp_socket<ssl_tcp_socket::impl>(parent, exe, handler, config, timer_factory),
           exe_{exe},
-          ssl_context_{ssl_context}
+          ssl_context_{ssl_context},
+          shutdown_timer_{exe}
     {
         stream_.emplace(exe_, ssl_context_);
     }
@@ -773,7 +842,31 @@ public:
 
     std::error_code close()
     {
-        state_ = state::disconnecting;
+        if (!is_connected() && !is_disconnecting())
+        {
+            // No completed handshake, so there is no TLS session to shut down. Closing the transport also cancels a
+            // handshake in progress.
+            state_ = state::disconnected;
+
+            boost::system::error_code ec{};
+            stream_->lowest_layer().close(ec);
+            return ec;
+        }
+
+        state_ = state::shutting_down;
+
+        // Cancel the pending read first, otherwise it would compete with async_shutdown for the peer's close_notify
+        boost::system::error_code ignored_ec{};
+        stream_->lowest_layer().cancel(ignored_ec);
+
+        // A peer that never answers close_notify must not hold the shutdown (and on_disconnected) forever
+        shutdown_timer_.expires_after(config_.ssl_shutdown_timeout);
+        shutdown_timer_.async_wait([self = shared_from_base()](const boost::system::error_code& ec) {
+            if (ec != boost::asio::error::operation_aborted)
+            {
+                self->on_shutdown_timeout();
+            }
+        });
 
         // Perform the SSL shutdown
         stream_->async_shutdown([self = shared_from_base()](const auto& ec) { self->on_shutdowned(ec); });
@@ -796,6 +889,11 @@ private:
 private:
     void on_handshake_completed(const boost::system::error_code& ec)
     {
+        if (!is_connecting())
+        {
+            return; // Disconnected while the handshake was in progress
+        }
+
         if (ec)
         {
             handle_disconnect(ec);
@@ -816,24 +914,33 @@ private:
         read();
     }
 
+    void on_shutdown_timeout()
+    {
+        if (!is_shutting_down())
+        {
+            return;
+        }
+
+        // Closing the transport completes the pending async_shutdown with an error
+        boost::system::error_code ignored_ec;
+        stream_->lowest_layer().close(ignored_ec);
+    }
+
     void on_shutdowned(const boost::system::error_code& ec)
     {
-        state_ = state::disconnected;
+        // Non-compliant servers don't participate in the SSL/TLS shutdown process and close the underlying transport
+        // layer, which completes the shutdown with `stream_truncated`; a timeout completes it with
+        // `operation_aborted`. Either way the connection is over, so the error is not reported.
+        std::ignore = ec;
 
+        shutdown_timer_.cancel();
+
+        // Close the transport before reporting: the handler may connect again from on_disconnected, which recreates
+        // the stream
         boost::system::error_code ignored_ec;
         stream_->lowest_layer().close(ignored_ec);
 
-        if (ec)
-        {
-            // Non-compliant servers don't participate in the SSL/TLS shutdown process and
-            // close the underlying transport layer. This causes the shutdown operation to
-            // complete with a `stream_truncated` error. One might decide not to log such
-            // errors as there are many non-compliant servers in the wild.
-            if (ec != boost::asio::ssl::error::stream_errors::stream_truncated)
-            {
-                // TODO: inform the handler about the shutdown error
-            }
-        }
+        complete_shutdown();
     }
 
 private:
@@ -843,6 +950,7 @@ private:
 private:
     using stream_type = boost::asio::ssl::stream<boost::asio::ip::tcp::socket>;
     std::optional<stream_type> stream_;
+    boost::asio::steady_timer shutdown_timer_;
 };
 
 ssl_tcp_socket::ssl_tcp_socket(boost::asio::any_io_executor exe,

@@ -14,8 +14,10 @@
 #include <boost/asio/write.hpp>
 #include <boost/asio/ssl.hpp>
 
+#include <array>
 #include <vector>
 #include <chrono>
+#include <optional>
 #include <functional>
 #include <utility>
 
@@ -859,4 +861,86 @@ LUX_TEST_CASE("tcp_inbound_socket",
 
     client_socket.close();
     acceptor.close();
+}
+
+LUX_TEST_CASE("ssl_tcp_inbound_socket", "reports disconnect only after SSL shutdown completes", "[io][net][tcp][ssl]")
+{
+    SECTION("Disconnect is reported when the client answers close_notify")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_inbound_socket_handler handler{};
+        const auto config = create_default_config();
+
+        auto server_ssl_ctx = lux::test::net::create_ssl_server_context();
+        auto client_ssl_ctx = lux::test::net::create_ssl_client_context();
+
+        boost::asio::ip::tcp::acceptor acceptor{io_context, lux::test::net::make_localhost_endpoint(0)};
+        boost::asio::ip::tcp::socket accepted_socket{io_context};
+        std::optional<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>> server_ssl_stream{};
+        boost::asio::ssl::stream<boost::asio::ip::tcp::socket> client_ssl_stream{io_context, client_ssl_ctx};
+
+        bool server_handshake_complete{false};
+        bool client_handshake_complete{false};
+
+        acceptor.async_accept(accepted_socket, [&](const boost::system::error_code& ec) {
+            REQUIRE_FALSE(ec);
+            server_ssl_stream.emplace(lux::move(accepted_socket), server_ssl_ctx);
+            server_ssl_stream->async_handshake(
+                boost::asio::ssl::stream_base::server,
+                [&](const boost::system::error_code& handshake_ec) { server_handshake_complete = !handshake_ec; });
+        });
+
+        client_ssl_stream.lowest_layer().async_connect(
+            lux::test::net::make_localhost_endpoint(acceptor.local_endpoint().port()),
+            [&](const boost::system::error_code& ec) {
+                REQUIRE_FALSE(ec);
+                client_ssl_stream.async_handshake(
+                    boost::asio::ssl::stream_base::client,
+                    [&](const boost::system::error_code& handshake_ec) { client_handshake_complete = !handshake_ec; });
+            });
+
+        const auto start = std::chrono::steady_clock::now();
+        while (!(server_handshake_complete && client_handshake_complete) &&
+               std::chrono::steady_clock::now() - start < std::chrono::seconds{2})
+        {
+            io_context.run_for(std::chrono::milliseconds{10});
+        }
+        REQUIRE(server_handshake_complete);
+        REQUIRE(client_handshake_complete);
+
+        // The client answers the server's close_notify with its own
+        std::array<char, 256> client_read_buffer{};
+        client_ssl_stream.async_read_some(boost::asio::buffer(client_read_buffer),
+                                          [&](const boost::system::error_code& ec, std::size_t) {
+                                              if (ec)
+                                              {
+                                                  client_ssl_stream.async_shutdown(
+                                                      [](const boost::system::error_code&) {});
+                                              }
+                                          });
+
+        lux::net::ssl_tcp_inbound_socket inbound_socket{lux::move(*server_ssl_stream), config};
+        inbound_socket.set_handler(handler);
+        inbound_socket.read();
+
+        REQUIRE_FALSE(inbound_socket.disconnect(false));
+        CHECK_FALSE(inbound_socket.is_connected());
+        CHECK(handler.disconnected_calls.empty()); // The close_notify exchange is still in progress
+
+        io_context.restart();
+        const auto shutdown_start = std::chrono::steady_clock::now();
+        while (handler.disconnected_calls.empty() &&
+               std::chrono::steady_clock::now() - shutdown_start < std::chrono::seconds{2})
+        {
+            io_context.run_for(std::chrono::milliseconds{10});
+        }
+
+        REQUIRE(handler.disconnected_calls.size() == 1);
+        CHECK_FALSE(handler.disconnected_calls.front());
+        CHECK(std::chrono::steady_clock::now() - shutdown_start < std::chrono::seconds{1}); // Answered, not timed out
+
+        boost::system::error_code ignored_ec{};
+        client_ssl_stream.lowest_layer().close(ignored_ec);
+        acceptor.close(ignored_ec);
+    }
 }
