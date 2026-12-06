@@ -280,6 +280,8 @@ private:
 private:
     std::error_code close_socket()
     {
+        // A resolve still in flight would otherwise open the socket again after the disconnect
+        resolver_.cancel();
         pending_data_to_send_.clear();
         return derived().close();
     }
@@ -404,6 +406,17 @@ private:
 
     void on_resolved(const boost::system::error_code& ec, const boost::asio::ip::tcp::resolver::results_type& results)
     {
+        if (ec == boost::asio::error::operation_aborted)
+        {
+            return; // Resolve was cancelled by a disconnect
+        }
+
+        // If in the meantime the socket was disconnected, don't let async_connect reopen it
+        if (!is_connecting())
+        {
+            return;
+        }
+
         if (ec)
         {
             handle_disconnect(ec);

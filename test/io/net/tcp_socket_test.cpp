@@ -892,7 +892,9 @@ LUX_TEST_CASE("ssl_tcp_socket", "returns error when connecting while already con
     CHECK(result2 == std::make_error_code(std::errc::operation_in_progress));
 }
 
-LUX_TEST_CASE("ssl_tcp_socket", "completes handshake successfully without certificate verification", "[io][net][tcp][ssl]")
+LUX_TEST_CASE("ssl_tcp_socket",
+              "completes handshake successfully without certificate verification",
+              "[io][net][tcp][ssl]")
 {
     boost::asio::io_context io_context;
     test_tcp_socket_handler handler;
@@ -962,5 +964,45 @@ LUX_TEST_CASE("ssl_tcp_socket", "completes handshake successfully without certif
         boost::system::error_code ignored_ec;
         ssl_server_stream->lowest_layer().close(ignored_ec);
     }
+    acceptor.close();
+}
+
+LUX_TEST_CASE("tcp_socket", "keeps socket closed when hostname resolve completes after disconnect", "[io][net][tcp]")
+{
+    boost::asio::io_context io_context;
+    test_tcp_socket_handler handler;
+    const auto config = create_default_config();
+    lux::time::timer_factory timer_factory{io_context.get_executor()};
+    lux::net::tcp_socket socket{io_context.get_executor(), handler, config, timer_factory};
+
+    boost::asio::ip::tcp::acceptor acceptor{io_context, boost::asio::ip::tcp::endpoint{boost::asio::ip::tcp::v4(), 0}};
+    const auto server_port = acceptor.local_endpoint().port();
+
+    boost::asio::ip::tcp::socket server_socket{io_context};
+    acceptor.async_accept(server_socket, [](const boost::system::error_code&) {});
+
+    SECTION("Reconnecting after disconnect during resolve connects once")
+    {
+        const lux::net::base::hostname_endpoint host_ep{"127.0.0.1", server_port};
+        REQUIRE_FALSE(socket.connect(host_ep));
+        REQUIRE_FALSE(socket.disconnect(false));
+
+        // Let the resolve finish; it must not reopen the socket behind the disconnect
+        io_context.run_for(std::chrono::milliseconds{200});
+        CHECK(handler.connected_calls == 0);
+
+        handler.on_connected_callback = [&]() { io_context.stop(); };
+
+        const lux::net::base::endpoint endpoint{lux::net::base::localhost, server_port};
+        CHECK_FALSE(socket.connect(endpoint));
+
+        io_context.restart();
+        io_context.run_for(std::chrono::milliseconds{200});
+
+        CHECK(handler.connected_calls == 1);
+        CHECK(socket.is_connected());
+    }
+
+    socket.disconnect(false);
     acceptor.close();
 }
