@@ -391,3 +391,40 @@ LUX_TEST_CASE("udp_socket", "receives multiple packets from external sender", "[
     sender_socket.close();
     socket.close(false);
 }
+
+LUX_TEST_CASE("udp_socket", "resumes sending after reopening an immediately closed socket", "[io][net]")
+{
+    boost::asio::io_context io_context;
+    test_udp_socket_handler handler;
+    const lux::net::base::udp_socket_config config{};
+    lux::net::udp_socket socket{io_context.get_executor(), handler, config};
+
+    boost::asio::ip::udp::socket receiver{
+        io_context,
+        boost::asio::ip::udp::endpoint{boost::asio::ip::make_address("127.0.0.1"), 0}};
+    const lux::net::base::endpoint target{lux::net::base::localhost, receiver.local_endpoint().port()};
+
+    const std::array<std::byte, 3> old_data{std::byte{'o'}, std::byte{'l'}, std::byte{'d'}};
+    const std::array<std::byte, 3> new_data{std::byte{'n'}, std::byte{'e'}, std::byte{'w'}};
+
+    SECTION("Packets queued before the close are dropped and the new one is sent")
+    {
+        REQUIRE_FALSE(socket.open());
+        socket.send(target, std::span<const std::byte>{old_data});
+        socket.send(target, std::span<const std::byte>{old_data});
+        socket.send(target, std::span<const std::byte>{old_data});
+
+        REQUIRE_FALSE(socket.close(false));
+        REQUIRE_FALSE(socket.open());
+
+        handler.on_data_sent_callback = [&](const auto&, const auto&) { io_context.stop(); };
+        socket.send(target, std::span<const std::byte>{new_data});
+
+        io_context.run_for(std::chrono::milliseconds(200));
+
+        REQUIRE(handler.data_sent_calls.size() == 1);
+        CHECK(handler.data_sent_calls.front().second == std::vector<std::byte>(new_data.begin(), new_data.end()));
+    }
+
+    socket.close(false);
+}

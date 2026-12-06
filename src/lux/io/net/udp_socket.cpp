@@ -4,13 +4,13 @@
 #include <lux/io/net/base/endpoint.hpp>
 
 #include <lux/support/assert.hpp>
-#include <lux/support/finally.hpp>
 #include <lux/support/move.hpp>
 #include <lux/utils/memory_arena.hpp>
 
 #include <boost/asio/ip/udp.hpp>
 #include <boost/asio/buffer.hpp>
 
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -116,6 +116,11 @@ public:
 
         state_ = state::closed;
 
+        // Drop queued packets and invalidate the in-flight send, so a reopened socket starts with an empty queue
+        pending_packets_.clear();
+        send_in_progress_ = false;
+        ++send_generation_;
+
         boost::system::error_code ec;
         socket_.close(ec);
 
@@ -144,10 +149,9 @@ public:
         auto buffer = memory_arena_->get(data.size());
         std::memcpy(buffer->data(), data.data(), data.size());
 
-        const bool can_send = pending_packets_.empty();
         pending_packets_.emplace_back(packet_to_send{endpoint, lux::move(buffer)});
 
-        if (can_send)
+        if (!send_in_progress_)
         {
             send_next_packet();
         }
@@ -205,47 +209,55 @@ private:
         }
 
         LUX_ASSERT(!pending_packets_.empty(), "No packets to send");
+        LUX_ASSERT(!send_in_progress_, "Another send is already in progress");
 
-        const auto& data = *pending_packets_.front().data;
-        const auto destination = pending_packets_.front().endpoint;
+        // The completion handler owns the packet, so its buffer stays alive until the operation completes, even if
+        // close_immediately() clears the queue in the meantime
+        auto packet = lux::move(pending_packets_.front());
+        pending_packets_.pop_front();
 
-        socket_.async_send_to(
-            boost::asio::buffer(data),
-            destination,
-            [self = shared_from_this()](const auto& ec, [[maybe_unused]] auto size) { self->on_sent(ec); });
+        const auto buffer = boost::asio::buffer(*packet.data);
+        const auto destination = packet.endpoint;
+
+        send_in_progress_ = true;
+        socket_.async_send_to(buffer,
+                              destination,
+                              [self = shared_from_this(), packet = lux::move(packet), generation = send_generation_](
+                                  const auto& ec,
+                                  [[maybe_unused]] auto size) { self->on_sent(ec, packet, generation); });
     }
 
-    void on_sent(const boost::system::error_code& ec)
+    void on_sent(const boost::system::error_code& ec, const auto& packet, std::uint64_t generation)
     {
+        if (generation != send_generation_)
         {
-            LUX_FINALLY(pending_packets_.pop_front());
+            return; // Completion of a send started before the socket was closed
+        }
 
-            if (ec == boost::asio::error::operation_aborted)
+        send_in_progress_ = false;
+
+        if (ec == boost::asio::error::operation_aborted)
+        {
+            return;
+        }
+
+        if (is_closed())
+        {
+            return;
+        }
+
+        if (handler_)
+        {
+            const auto ep = lux::net::from_boost_endpoint(packet.endpoint);
+            const auto data = std::span<const std::byte>(packet.data->data(), packet.data->size());
+
+            if (!ec)
             {
-                return;
+                handler_->on_data_sent(ep, data);
             }
-
-            if (is_closed())
+            else
             {
-                return;
-            }
-
-            const auto& packet = pending_packets_.front();
-            const auto& destination = packet.endpoint;
-            const auto& data = std::span<const std::byte>(packet.data->data(), packet.data->size());
-
-            if (handler_)
-            {
-                const auto ep = lux::net::from_boost_endpoint(destination);
-
-                if (!ec)
-                {
-                    handler_->on_data_sent(ep, data);
-                }
-                else
-                {
-                    handler_->on_send_error(ep, data, ec);
-                }
+                handler_->on_send_error(ep, data, ec);
             }
         }
 
@@ -276,7 +288,9 @@ private:
         boost::asio::ip::udp::endpoint endpoint;
         arena_element data; // Data to send, managed by memory arena
     };
-    std::deque<packet_to_send> pending_packets_; // Queue of packets to send
+    std::deque<packet_to_send> pending_packets_; // Packets waiting to be sent, without the one in flight
+    bool send_in_progress_{false};
+    std::uint64_t send_generation_{0}; // Bumped on close to discard completions of sends from before the close
 };
 
 udp_socket::udp_socket(boost::asio::any_io_executor exe,
