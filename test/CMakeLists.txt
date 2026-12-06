@@ -1,9 +1,11 @@
 cflex_add_executable(lux-test SOURCES
     test_case.hpp
+    debug_dialogs_listener.cpp
 
     logger/logger_test.cpp
     
     support/container_test.cpp
+    support/debug_test.cpp
     support/enum_test.cpp
     support/exception_test.cpp
     support/expiring_ref_test.cpp
