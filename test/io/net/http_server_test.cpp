@@ -1,5 +1,7 @@
 ﻿#include "test_case.hpp"
 #include "io/net/test_utils.hpp"
+#include "io/net/mocks/socket_factory_mock.hpp"
+#include "io/net/mocks/tcp_inbound_socket_mock.hpp"
 
 #include <lux/io/net/http_server.hpp>
 #include <lux/io/net/socket_factory.hpp>
@@ -9,6 +11,7 @@
 #include <lux/io/net/base/http_method.hpp>
 #include <lux/io/net/base/http_status.hpp>
 #include <lux/io/time/timer_factory.hpp>
+#include <lux/support/move.hpp>
 
 #include <catch2/catch_all.hpp>
 
@@ -646,6 +649,37 @@ LUX_TEST_CASE("http_server", "handles different HTTP methods", "[io][net][http][
     server.stop();
 }
 
+LUX_TEST_CASE("http_server", "ignores session disconnect arriving after server is destroyed", "[io][net][http][server]")
+{
+    SECTION("Graceful disconnect completing after server destruction releases the session")
+    {
+        test::socket_factory_mock socket_factory{};
+        test_http_server_handler handler{};
+        const auto config = create_default_http_server_config();
+        auto server = std::make_unique<lux::net::http_server>(config, handler, socket_factory);
+        REQUIRE(socket_factory.created_acceptors_.size() == 1);
+
+        bool session_destroyed{false};
+        auto socket_ptr = std::make_unique<test::tcp_inbound_socket_mock>();
+        test::tcp_inbound_socket_mock* const socket{socket_ptr.get()};
+        socket->set_destroy_callback([&session_destroyed] { session_destroyed = true; });
+
+        socket_factory.created_acceptors_.front()->simulate_accept(lux::move(socket_ptr));
+        REQUIRE(socket->set_handler_call_count() == 1);
+        REQUIRE(socket->read_call_count() == 1);
+
+        // The mock leaves the graceful disconnect pending, so the session outlives the server
+        server.reset();
+        REQUIRE(socket->disconnect_call_count() == 1);
+        REQUIRE_FALSE(session_destroyed);
+
+        // Destroys the session and the socket: socket must not be used afterwards
+        socket->simulate_disconnect(std::error_code{});
+        CHECK(session_destroyed);
+        CHECK(handler.error_calls == 0);
+    }
+}
+
 LUX_TEST_CASE("ssl_http_server", "handles HTTPS request successfully", "[io][net][http][server][ssl]")
 {
     boost::asio::io_context io_context;
@@ -712,4 +746,3 @@ LUX_TEST_CASE("ssl_http_server", "handles HTTPS request successfully", "[io][net
 
     server.stop();
 }
-

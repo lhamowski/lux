@@ -430,9 +430,14 @@ private:
             return;
         }
 
-        auto session = std::make_shared<http_session>(lux::move(socket_ptr), handler_, [this](http_session* addr) {
-            unregister_session(addr);
-        });
+        auto session = std::make_shared<http_session>(lux::move(socket_ptr),
+                                                      handler_,
+                                                      [weak_self = weak_from_this()](http_session* const addr) {
+                                                          if (const auto self{weak_self.lock()})
+                                                          {
+                                                              self->unregister_session(addr);
+                                                          }
+                                                      });
 
         {
             std::lock_guard lock{sessions_mutex_};
@@ -463,7 +468,7 @@ private:
 http_server::http_server(const lux::net::base::http_server_config& config,
                          lux::net::base::http_server_handler& handler,
                          lux::net::base::socket_factory& socket_factory)
-    : impl_{std::make_unique<impl>(config, handler, socket_factory)}
+    : impl_{std::make_shared<impl>(config, handler, socket_factory)}
 {
 }
 
@@ -471,7 +476,7 @@ http_server::http_server(const lux::net::base::http_server_config& config,
                          lux::net::base::http_server_handler& handler,
                          lux::net::base::socket_factory& socket_factory,
                          lux::net::base::ssl_context& ssl_context)
-    : impl_{std::make_unique<impl>(config, handler, socket_factory, ssl_context)}
+    : impl_{std::make_shared<impl>(config, handler, socket_factory, ssl_context)}
 {
 }
 
