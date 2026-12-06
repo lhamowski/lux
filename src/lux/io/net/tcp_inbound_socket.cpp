@@ -153,8 +153,8 @@ private:
     base_tcp_inbound_socket(lux::net::base::tcp_inbound_socket& parent,
                             const lux::net::base::tcp_inbound_socket_config& config)
         : parent_{&parent},
-          memory_arena_{lux::make_growable_memory_arena(config.buffer.initial_send_chunk_size,
-                                                        config.buffer.initial_send_chunk_count)},
+          memory_arena_{lux::make_growable_memory_arena(config.buffer.initial_send_chunk_count,
+                                                        config.buffer.initial_send_chunk_size)},
           read_buffer_{config.buffer.read_buffer_size}
     {
     }

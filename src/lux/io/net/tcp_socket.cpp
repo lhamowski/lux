@@ -228,8 +228,8 @@ private:
           parent_{&parent},
           handler_{&handler},
           config_{config},
-          memory_arena_{lux::make_growable_memory_arena(config_.buffer.initial_send_chunk_size,
-                                                        config_.buffer.initial_send_chunk_count)},
+          memory_arena_{lux::make_growable_memory_arena(config_.buffer.initial_send_chunk_count,
+                                                        config_.buffer.initial_send_chunk_size)},
           read_buffer_{config_.buffer.read_buffer_size},
           timer_factory_{timer_factory}
     {
