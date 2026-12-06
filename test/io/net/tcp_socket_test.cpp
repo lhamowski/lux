@@ -10,6 +10,7 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/asio/ssl.hpp>
 
@@ -1004,5 +1005,78 @@ LUX_TEST_CASE("tcp_socket", "keeps socket closed when hostname resolve completes
     }
 
     socket.disconnect(false);
+    acceptor.close();
+}
+
+LUX_TEST_CASE("tcp_socket", "delivers whole queued payload to peer when disconnecting gracefully", "[io][net][tcp]")
+{
+    boost::asio::io_context io_context;
+    test_tcp_socket_handler handler;
+    const auto config = create_default_config();
+    lux::time::timer_factory timer_factory{io_context.get_executor()};
+    lux::net::tcp_socket socket{io_context.get_executor(), handler, config, timer_factory};
+
+    boost::asio::ip::tcp::acceptor acceptor{io_context, boost::asio::ip::tcp::endpoint{boost::asio::ip::tcp::v4(), 0}};
+    const auto server_port = acceptor.local_endpoint().port();
+
+    boost::asio::ip::tcp::socket server_socket{io_context};
+    std::array<char, 64 * 1024> server_buffer{};
+    std::size_t server_bytes_received{0};
+    bool server_got_eof{false};
+
+    // Too large to fit into the socket buffers, so the write is still pending when the receive side is shut down
+    const std::vector<std::byte> payload(8 * 1024 * 1024, std::byte{'x'});
+
+    std::function<void()> server_read = [&]() {
+        server_socket.async_read_some(boost::asio::buffer(server_buffer),
+                                      [&](const boost::system::error_code& ec, std::size_t size) {
+                                          server_bytes_received += size;
+                                          if (ec)
+                                          {
+                                              server_got_eof = ec == boost::asio::error::eof;
+                                              return;
+                                          }
+                                          server_read();
+                                      });
+    };
+
+    acceptor.async_accept(server_socket, [&](const boost::system::error_code& ec) {
+        if (!ec)
+        {
+            server_read();
+        }
+    });
+
+    bool disconnected{false};
+    handler.on_connected_callback = [&]() {
+        // Posted, so the socket has started its read before the receive side is shut down
+        boost::asio::post(io_context, [&]() {
+            REQUIRE_FALSE(socket.send(std::span<const std::byte>{payload}));
+            REQUIRE_FALSE(socket.disconnect(true));
+        });
+    };
+    handler.on_disconnected_callback = [&](const std::error_code& ec, bool) {
+        CHECK_FALSE(ec);
+        disconnected = true;
+    };
+
+    SECTION("Peer receives every byte followed by EOF")
+    {
+        const lux::net::base::endpoint endpoint{lux::net::base::localhost, server_port};
+        REQUIRE_FALSE(socket.connect(endpoint));
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (!(disconnected && server_got_eof) && std::chrono::steady_clock::now() < deadline)
+        {
+            io_context.run_one_for(std::chrono::milliseconds{10});
+        }
+
+        CHECK(disconnected);
+        CHECK(server_got_eof);
+        CHECK(server_bytes_received == payload.size());
+        CHECK(handler.data_sent_calls.size() == 1);
+    }
+
+    server_socket.close();
     acceptor.close();
 }

@@ -474,6 +474,13 @@ private:
 
         if (ec)
         {
+            if (is_disconnecting())
+            {
+                // shutdown_receive() completes the pending read with EOF on some platforms (e.g. Linux). The queued
+                // data still has to be sent, so stop reading and let on_sent() finish the disconnect.
+                return;
+            }
+
             handle_disconnect(ec);
             return;
         }

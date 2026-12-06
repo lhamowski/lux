@@ -781,3 +781,82 @@ LUX_TEST_CASE("ssl_tcp_inbound_socket", "returns error when sending while discon
     }
     acceptor.close();
 }
+
+LUX_TEST_CASE("tcp_inbound_socket",
+              "delivers whole queued payload to peer when disconnecting gracefully",
+              "[io][net][tcp]")
+{
+    boost::asio::io_context io_context;
+    test_tcp_inbound_socket_handler handler;
+    const auto config = create_default_config();
+
+    boost::asio::ip::tcp::acceptor acceptor{io_context, boost::asio::ip::tcp::endpoint{boost::asio::ip::tcp::v4(), 0}};
+    const auto server_port = acceptor.local_endpoint().port();
+
+    boost::asio::ip::tcp::socket client_socket{io_context};
+    boost::asio::ip::tcp::socket accepted_socket{io_context};
+
+    bool accepted{false};
+    acceptor.async_accept(accepted_socket, [&](const boost::system::error_code& ec) { accepted = !ec; });
+    client_socket.async_connect(lux::test::net::make_localhost_endpoint(server_port),
+                                [](const boost::system::error_code&) {});
+
+    const auto accept_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    while (!accepted && std::chrono::steady_clock::now() < accept_deadline)
+    {
+        io_context.run_one_for(std::chrono::milliseconds{10});
+    }
+    REQUIRE(accepted);
+
+    lux::net::tcp_inbound_socket inbound_socket{lux::move(accepted_socket), config};
+    inbound_socket.set_handler(handler);
+
+    std::array<char, 64 * 1024> client_buffer{};
+    std::size_t client_bytes_received{0};
+    bool client_got_eof{false};
+
+    std::function<void()> client_read = [&]() {
+        client_socket.async_read_some(boost::asio::buffer(client_buffer),
+                                      [&](const boost::system::error_code& ec, std::size_t size) {
+                                          client_bytes_received += size;
+                                          if (ec)
+                                          {
+                                              client_got_eof = ec == boost::asio::error::eof;
+                                              return;
+                                          }
+                                          client_read();
+                                      });
+    };
+
+    bool disconnected{false};
+    handler.on_disconnected_callback = [&](const std::error_code& ec) {
+        CHECK_FALSE(ec);
+        disconnected = true;
+    };
+
+    // Too large to fit into the socket buffers, so the write is still pending when the receive side is shut down
+    const std::vector<std::byte> payload(8 * 1024 * 1024, std::byte{'x'});
+
+    SECTION("Pending read does not cut off the queued send")
+    {
+        inbound_socket.read();
+        client_read();
+
+        REQUIRE_FALSE(inbound_socket.send(std::span<const std::byte>{payload}));
+        REQUIRE_FALSE(inbound_socket.disconnect(true));
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (!(disconnected && client_got_eof) && std::chrono::steady_clock::now() < deadline)
+        {
+            io_context.run_one_for(std::chrono::milliseconds{10});
+        }
+
+        CHECK(disconnected);
+        CHECK(client_got_eof);
+        CHECK(client_bytes_received == payload.size());
+        CHECK(handler.data_sent_calls.size() == 1);
+    }
+
+    client_socket.close();
+    acceptor.close();
+}
