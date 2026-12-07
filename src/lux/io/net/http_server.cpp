@@ -247,16 +247,20 @@ private:
     {
         std::ignore = socket;
 
+        if (state_ == state::closing || state_ == state::closed)
+        {
+            return; // The session takes no new requests after close
+        }
+
         set_state(state::parsing);
         parser_.parse(data);
     }
 
     void on_data_sent(lux::net::base::tcp_inbound_socket& socket, const std::span<const std::byte>& data) override
     {
+        // The whole response is already queued in the socket, and disconnect(true) flushes it before closing
         std::ignore = socket;
         std::ignore = data;
-
-        set_state(state::idle);
     }
 
 private:
@@ -266,6 +270,11 @@ private:
         if (!handler_.is_valid())
         {
             return; // Handler is no longer valid, do not process the request
+        }
+
+        if (state_ == state::closing || state_ == state::closed)
+        {
+            return; // A pipelined request parsed after the handler of an earlier one closed the session
         }
 
         set_state(state::responding);
@@ -303,8 +312,16 @@ private:
 
         if (state_ == state::closing)
         {
-            socket_ptr_->disconnect(true);
+            socket_ptr_->disconnect(true); // The handler closed the session while responding
+            return;
         }
+
+        if (state_ == state::closed)
+        {
+            return;
+        }
+
+        set_state(state::idle);
     }
 
     void on_parse_error(const std::error_code& ec) override
@@ -312,6 +329,11 @@ private:
         if (!handler_.is_valid())
         {
             return; // Handler is no longer valid, do not process the error
+        }
+
+        if (state_ == state::closing || state_ == state::closed)
+        {
+            return; // Pipelined data that follows a request whose handler closed the session
         }
 
         set_state(state::idle);
@@ -329,8 +351,10 @@ private:
     };
     state state_{state::idle};
 
-    void set_state(state new_state)
+    void set_state(const state new_state)
     {
+        LUX_ASSERT(state_ != state::closed && (state_ != state::closing || new_state == state::closed),
+                   "A closing session may only become closed");
         state_ = new_state;
     }
 

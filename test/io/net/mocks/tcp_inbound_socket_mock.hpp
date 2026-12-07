@@ -8,6 +8,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
 #include <system_error>
 #include <tuple>
 
@@ -73,6 +74,18 @@ public:
     {
         LUX_ASSERT(handler_, "Handler must be set before simulating a disconnect");
         handler_->on_disconnected(*this, ec);
+    }
+
+    void simulate_data_read(const std::string& data)
+    {
+        LUX_ASSERT(handler_, "Handler must be set before simulating a read");
+        handler_->on_data_read(*this, std::as_bytes(std::span{data}));
+    }
+
+    void simulate_data_sent(const std::string& data)
+    {
+        LUX_ASSERT(handler_, "Handler must be set before simulating a send completion");
+        handler_->on_data_sent(*this, std::as_bytes(std::span{data}));
     }
 
     void set_destroy_callback(std::function<void()> callback)

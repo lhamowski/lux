@@ -680,6 +680,140 @@ LUX_TEST_CASE("http_server", "ignores session disconnect arriving after server i
     }
 }
 
+LUX_TEST_CASE("http_server", "closes session on stop while the response is still being sent", "[io][net][http][server]")
+{
+    test::socket_factory_mock socket_factory{};
+    test_http_server_handler handler{};
+    const auto config = create_default_http_server_config();
+    lux::net::http_server server{config, handler, socket_factory};
+    REQUIRE(socket_factory.created_acceptors_.size() == 1);
+
+    auto socket_ptr = std::make_unique<test::tcp_inbound_socket_mock>();
+    test::tcp_inbound_socket_mock* const socket{socket_ptr.get()};
+    socket_factory.created_acceptors_.front()->simulate_accept(lux::move(socket_ptr));
+    REQUIRE(socket->read_call_count() == 1);
+
+    const std::string request{create_http_request("GET", "/", "", {{"Host", "localhost"}})};
+
+    SECTION("Stop after the response is queued disconnects once, also after the send completes")
+    {
+        // The mock queues the response without reporting the send completion
+        socket->simulate_data_read(request);
+        REQUIRE(handler.request_calls == 1);
+        REQUIRE(socket->send_call_count() > 0);
+        REQUIRE(socket->disconnect_call_count() == 0);
+
+        server.stop();
+        CHECK(socket->disconnect_call_count() == 1);
+
+        socket->simulate_data_sent("HTTP/1.1 200 OK\r\n");
+        CHECK(socket->disconnect_call_count() == 1);
+    }
+
+    SECTION("Stop from the request handler disconnects once after the response is queued")
+    {
+        std::size_t disconnects_during_handler{0};
+        handler.handle_request_callback = [&](const lux::net::base::http_request& req) {
+            std::ignore = req;
+            server.stop();
+            disconnects_during_handler = socket->disconnect_call_count();
+            return lux::net::base::http_response{lux::net::base::http_status::ok};
+        };
+
+        socket->simulate_data_read(request);
+        REQUIRE(handler.request_calls == 1);
+        CHECK(disconnects_during_handler == 0);
+        CHECK(socket->send_call_count() > 0);
+        CHECK(socket->disconnect_call_count() == 1);
+
+        socket->simulate_data_sent("HTTP/1.1 200 OK\r\n");
+        CHECK(socket->disconnect_call_count() == 1);
+    }
+
+    // Completes the pending graceful disconnect: destroys the session and the socket
+    socket->simulate_disconnect(std::error_code{});
+}
+
+LUX_TEST_CASE("http_server",
+              "ignores requests arriving on a keep-alive session after server stop",
+              "[io][net][http][server]")
+{
+    SECTION("Request read after stop and send completion is not passed to the handler")
+    {
+        test::socket_factory_mock socket_factory{};
+        test_http_server_handler handler{};
+        const auto config = create_default_http_server_config();
+        lux::net::http_server server{config, handler, socket_factory};
+        REQUIRE(socket_factory.created_acceptors_.size() == 1);
+
+        auto socket_ptr = std::make_unique<test::tcp_inbound_socket_mock>();
+        test::tcp_inbound_socket_mock* const socket{socket_ptr.get()};
+        socket_factory.created_acceptors_.front()->simulate_accept(lux::move(socket_ptr));
+        REQUIRE(socket->read_call_count() == 1);
+
+        const std::string request{create_http_request("GET", "/", "", {{"Host", "localhost"}})};
+        socket->simulate_data_read(request);
+        REQUIRE(handler.request_calls == 1);
+
+        server.stop();
+        socket->simulate_data_sent("HTTP/1.1 200 OK\r\n");
+        socket->simulate_data_read(request);
+        CHECK(handler.request_calls == 1);
+
+        // Completes the pending graceful disconnect: destroys the session and the socket
+        socket->simulate_disconnect(std::error_code{});
+    }
+}
+
+LUX_TEST_CASE("http_server",
+              "ignores pipelined data that follows a request whose handler stops the server",
+              "[io][net][http][server]")
+{
+    test::socket_factory_mock socket_factory{};
+    test_http_server_handler handler{};
+    const auto config = create_default_http_server_config();
+    lux::net::http_server server{config, handler, socket_factory};
+    REQUIRE(socket_factory.created_acceptors_.size() == 1);
+
+    auto socket_ptr = std::make_unique<test::tcp_inbound_socket_mock>();
+    test::tcp_inbound_socket_mock* const socket{socket_ptr.get()};
+    socket_factory.created_acceptors_.front()->simulate_accept(lux::move(socket_ptr));
+    REQUIRE(socket->read_call_count() == 1);
+
+    std::size_t send_calls_after_stop{0};
+    handler.handle_request_callback = [&](const lux::net::base::http_request& req) {
+        std::ignore = req;
+        server.stop();
+        return lux::net::base::http_response{lux::net::base::http_status::ok};
+    };
+
+    const std::string request{create_http_request("GET", "/", "", {{"Host", "localhost"}})};
+
+    SECTION("Second request in the same read is not passed to the handler")
+    {
+        socket->simulate_data_read(request + request);
+        send_calls_after_stop = socket->send_call_count();
+
+        CHECK(handler.request_calls == 1);
+        CHECK(socket->disconnect_call_count() == 1);
+    }
+
+    SECTION("Malformed data in the same read is not reported as a server error")
+    {
+        socket->simulate_data_read(request + "NOT A VALID REQUEST\r\n\r\n");
+        send_calls_after_stop = socket->send_call_count();
+
+        CHECK(handler.request_calls == 1);
+        CHECK(handler.error_calls == 0);
+        CHECK(socket->disconnect_call_count() == 1);
+    }
+
+    CHECK(send_calls_after_stop > 0); // The first response is still sent
+
+    // Completes the pending graceful disconnect: destroys the session and the socket
+    socket->simulate_disconnect(std::error_code{});
+}
+
 LUX_TEST_CASE("ssl_http_server", "handles HTTPS request successfully", "[io][net][http][server][ssl]")
 {
     boost::asio::io_context io_context;
