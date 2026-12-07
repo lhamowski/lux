@@ -1256,3 +1256,91 @@ LUX_TEST_CASE("ssl_tcp_socket", "reports disconnect when peer never answers clos
         CHECK_FALSE(client_socket.connect(endpoint)); // Disconnected, so it can connect again
     }
 }
+
+namespace {
+
+// Accepts TCP connections without TLS and closes each one at once, so every TLS handshake fails
+class closing_tcp_server
+{
+public:
+    explicit closing_tcp_server(boost::asio::io_context& io_context)
+        : acceptor_{io_context, boost::asio::ip::tcp::endpoint{boost::asio::ip::make_address("127.0.0.1"), 0}}
+    {
+        accept();
+    }
+
+public:
+    std::uint16_t port() const
+    {
+        return acceptor_.local_endpoint().port();
+    }
+
+    std::size_t accepted_count() const
+    {
+        return accepted_count_;
+    }
+
+private:
+    void accept()
+    {
+        acceptor_.async_accept([this](const boost::system::error_code& ec, boost::asio::ip::tcp::socket socket) {
+            if (ec)
+            {
+                return;
+            }
+
+            ++accepted_count_;
+            boost::system::error_code ignored_ec{};
+            socket.close(ignored_ec);
+            accept();
+        });
+    }
+
+private:
+    boost::asio::ip::tcp::acceptor acceptor_;
+    std::size_t accepted_count_{0};
+};
+
+} // namespace
+
+LUX_TEST_CASE("ssl_tcp_socket",
+              "stops reconnecting after max_attempts when the TLS handshake fails",
+              "[io][net][tcp][ssl]")
+{
+    SECTION("Each attempt connects over TCP but fails the handshake, so only max_attempts reconnects follow")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_socket_handler handler{};
+        auto config = create_default_config();
+        config.reconnect.enabled = true;
+        config.reconnect.reconnect_policy.strategy =
+            lux::time::base::retry_policy::backoff_strategy::exponential_backoff;
+        config.reconnect.reconnect_policy.max_attempts = 2;
+        config.reconnect.reconnect_policy.base_delay = std::chrono::milliseconds{10};
+        config.reconnect.reconnect_policy.max_delay = std::chrono::milliseconds{50};
+        lux::time::timer_factory timer_factory{io_context.get_executor()};
+        auto client_ssl_ctx = lux::test::net::create_ssl_client_context();
+
+        closing_tcp_server server{io_context};
+        lux::net::ssl_tcp_socket client_socket{io_context.get_executor(),
+                                               handler,
+                                               config,
+                                               timer_factory,
+                                               client_ssl_ctx};
+
+        REQUIRE_FALSE(client_socket.connect(lux::net::base::endpoint{lux::net::base::localhost, server.port()}));
+
+        // Bounded by the accept count, so a socket that never stops reconnecting doesn't hang the test
+        run_until(
+            io_context,
+            [&] {
+                const bool gave_up{!handler.will_reconnect_flags.empty() && !handler.will_reconnect_flags.back()};
+                return gave_up || server.accepted_count() >= 6;
+            },
+            std::chrono::seconds{5});
+
+        CHECK(server.accepted_count() == 3); // The first connect and 2 reconnects
+        CHECK(handler.connected_calls == 0);
+        CHECK(handler.will_reconnect_flags == std::vector<bool>{true, true, false});
+    }
+}

@@ -510,13 +510,27 @@ private:
             return;
         }
 
+        derived().on_connection_established();
+    }
+
+    // Marks the connection as usable: right after the TCP connect for a plain socket, after the handshake for SSL
+    void complete_connect()
+    {
+        state_ = state::connected;
+
+        // Only a fully established connection resets the attempts, so a failing TLS handshake counts against them
         if (reconnect_executor_)
         {
-            // If we successfully connected, reset the reconnect executor
             reconnect_executor_->reset();
         }
 
-        derived().on_connection_established();
+        if (handler_)
+        {
+            LUX_ASSERT(parent_, "TCP socket parent must not be null");
+            handler_->on_connected(*parent_);
+        }
+
+        read();
     }
 
     void on_read(const boost::system::error_code& ec, std::size_t size)
@@ -697,15 +711,7 @@ public:
 public:
     void on_connection_established()
     {
-        state_ = state::connected;
-
-        if (handler_)
-        {
-            LUX_ASSERT(parent_, "TCP socket parent must not be null");
-            handler_->on_connected(*parent_);
-        }
-
-        read();
+        complete_connect();
     }
 
 private:
@@ -903,15 +909,7 @@ private:
         // We want to mark the socket as connected only after the handshake is complete, even though the underlying TCP
         // connection is already established. This ensures that any data sent or received is properly
         // encrypted/decrypted.
-        state_ = state::connected;
-
-        if (handler_)
-        {
-            LUX_ASSERT(parent_, "TCP socket parent must not be null");
-            handler_->on_connected(*parent_);
-        }
-
-        read();
+        complete_connect();
     }
 
     void on_shutdown_timeout()
