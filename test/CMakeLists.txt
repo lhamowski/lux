@@ -46,6 +46,7 @@ if(LUX_ENABLE_IO)
         io/net/http_server_app_test.cpp
         io/net/http_server_test.cpp
         io/net/socket_factory_test.cpp
+        io/net/ssl_utils_test.cpp
         io/net/tcp_acceptor_test.cpp
         io/net/tcp_inbound_socket_test.cpp
         io/net/tcp_socket_test.cpp

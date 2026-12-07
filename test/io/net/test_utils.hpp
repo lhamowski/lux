@@ -8,6 +8,7 @@
 #include <catch2/catch_all.hpp>
 
 #include <cstdint>
+#include <string>
 
 namespace lux::test::net {
 
@@ -24,12 +25,15 @@ inline boost::asio::ssl::context create_ssl_client_context()
     return ctx;
 }
 
-inline boost::asio::ssl::context create_ssl_server_context()
+// Self-signed certificate for CN=localhost and its private key, both PEM-encoded
+struct test_certificate
 {
-    boost::asio::ssl::context ctx{boost::asio::ssl::context::tlsv12_server};
-    ctx.set_options(boost::asio::ssl::context::default_workarounds | boost::asio::ssl::context::no_sslv2 |
-                    boost::asio::ssl::context::single_dh_use);
+    std::string certificate_pem;
+    std::string private_key_pem;
+};
 
+inline test_certificate create_test_certificate()
+{
     EVP_PKEY* pkey = EVP_PKEY_new();
     REQUIRE(pkey != nullptr);
 
@@ -73,15 +77,34 @@ inline boost::asio::ssl::context create_ssl_server_context()
     BUF_MEM* key_mem;
     BIO_get_mem_ptr(key_bio, &key_mem);
 
-    ctx.use_certificate_chain(boost::asio::buffer(cert_mem->data, cert_mem->length));
-    ctx.use_private_key(boost::asio::buffer(key_mem->data, key_mem->length), boost::asio::ssl::context::pem);
+    test_certificate certificate{
+        .certificate_pem = std::string{cert_mem->data, cert_mem->length},
+        .private_key_pem = std::string{key_mem->data, key_mem->length},
+    };
 
     BIO_free(cert_bio);
     BIO_free(key_bio);
     X509_free(x509);
     EVP_PKEY_free(pkey);
 
+    return certificate;
+}
+
+inline boost::asio::ssl::context create_ssl_server_context(const test_certificate& certificate)
+{
+    boost::asio::ssl::context ctx{boost::asio::ssl::context::tlsv12_server};
+    ctx.set_options(boost::asio::ssl::context::default_workarounds | boost::asio::ssl::context::no_sslv2 |
+                    boost::asio::ssl::context::single_dh_use);
+
+    ctx.use_certificate_chain(boost::asio::buffer(certificate.certificate_pem));
+    ctx.use_private_key(boost::asio::buffer(certificate.private_key_pem), boost::asio::ssl::context::pem);
+
     return ctx;
+}
+
+inline boost::asio::ssl::context create_ssl_server_context()
+{
+    return create_ssl_server_context(create_test_certificate());
 }
 
 } // namespace lux::test::net

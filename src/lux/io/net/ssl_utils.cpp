@@ -14,22 +14,19 @@ void set_default_ssl_verify_paths(lux::net::base::ssl_context& ssl_context)
     const HCERTSTORE system_store{CertOpenSystemStoreA(0, "ROOT")};
     if (system_store != nullptr)
     {
-        X509_STORE* const store{X509_STORE_new()};
-        if (store != nullptr)
-        {
-            PCCERT_CONTEXT cert_context{nullptr};
-            while ((cert_context = CertEnumCertificatesInStore(system_store, cert_context)) != nullptr)
-            {
-                const auto* encoded{reinterpret_cast<const unsigned char*>(cert_context->pbCertEncoded)};
-                X509* const x509{d2i_X509(nullptr, &encoded, cert_context->cbCertEncoded)};
-                if (x509 != nullptr)
-                {
-                    X509_STORE_add_cert(store, x509);
-                    X509_free(x509);
-                }
-            }
+        // Adds to the context's own store, so certificate authorities and settings loaded into it earlier are kept
+        X509_STORE* const store{SSL_CTX_get_cert_store(ssl_context.native_handle())};
 
-            SSL_CTX_set_cert_store(ssl_context.native_handle(), store);
+        PCCERT_CONTEXT cert_context{nullptr};
+        while ((cert_context = CertEnumCertificatesInStore(system_store, cert_context)) != nullptr)
+        {
+            const auto* encoded{reinterpret_cast<const unsigned char*>(cert_context->pbCertEncoded)};
+            X509* const x509{d2i_X509(nullptr, &encoded, cert_context->cbCertEncoded)};
+            if (x509 != nullptr)
+            {
+                X509_STORE_add_cert(store, x509); // A certificate already in the store is ignored
+                X509_free(x509);
+            }
         }
 
         CertCloseStore(system_store, 0);
