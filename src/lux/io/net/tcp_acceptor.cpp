@@ -202,8 +202,14 @@ tcp_acceptor::tcp_acceptor(boost::asio::any_io_executor exe,
 
 tcp_acceptor::~tcp_acceptor()
 {
-    LUX_ASSERT(impl_, "TCP acceptor implementation must not be null");
+    if (!impl_)
+    {
+        return; // Moved-from acceptor
+    }
+
+    // The pending accept keeps the impl alive, so the acceptor must be closed here to release the port
     impl_->detach_external_references();
+    impl_->close();
 }
 
 std::error_code tcp_acceptor::listen(const lux::net::base::endpoint& endpoint)
@@ -339,8 +345,14 @@ ssl_tcp_acceptor::ssl_tcp_acceptor(boost::asio::any_io_executor exe,
 
 ssl_tcp_acceptor::~ssl_tcp_acceptor()
 {
-    LUX_ASSERT(impl_, "SSL TCP acceptor implementation must not be null");
+    if (!impl_)
+    {
+        return; // Moved-from acceptor
+    }
+
+    // The pending accept keeps the impl alive, so the acceptor must be closed here to release the port
     impl_->detach_external_references();
+    impl_->close();
 }
 
 std::error_code ssl_tcp_acceptor::listen(const lux::net::base::endpoint& endpoint)

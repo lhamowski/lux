@@ -10,7 +10,9 @@
 #include <boost/asio/ip/udp.hpp>
 
 #include <vector>
+#include <cstdint>
 #include <cstring>
+#include <optional>
 #include <thread>
 #include <chrono>
 #include <functional>
@@ -65,6 +67,26 @@ public:
     std::function<void(const lux::net::base::endpoint&, const std::span<const std::byte>&, const std::error_code&)>
         on_send_error_callback;
 };
+
+// Returns a port that was free a moment ago
+std::uint16_t reserve_udp_port(boost::asio::io_context& io_context)
+{
+    const boost::asio::ip::udp::socket socket{
+        io_context,
+        boost::asio::ip::udp::endpoint{boost::asio::ip::make_address("127.0.0.1"), 0}};
+    return socket.local_endpoint().port();
+}
+
+// Binds a plain socket without SO_REUSEADDR, so it fails while anything else still holds the port
+boost::system::error_code bind_udp_port(boost::asio::io_context& io_context, const std::uint16_t port)
+{
+    boost::asio::ip::udp::socket socket{io_context};
+    socket.open(boost::asio::ip::udp::v4());
+
+    boost::system::error_code ec{};
+    socket.bind(boost::asio::ip::udp::endpoint{boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+    return ec;
+}
 
 } // namespace
 
@@ -427,4 +449,43 @@ LUX_TEST_CASE("udp_socket", "resumes sending after reopening an immediately clos
     }
 
     socket.close(false);
+}
+
+LUX_TEST_CASE("udp_socket", "releases its port when the socket is destroyed while open", "[io][net]")
+{
+    SECTION("Port can be bound again right after destruction without a prior close")
+    {
+        boost::asio::io_context io_context{};
+        test_udp_socket_handler handler{};
+        const lux::net::base::udp_socket_config config{};
+
+        const auto port = reserve_udp_port(io_context);
+
+        std::optional<lux::net::udp_socket> socket{};
+        socket.emplace(io_context.get_executor(), handler, config);
+        REQUIRE_FALSE(socket->open());
+        REQUIRE_FALSE(socket->bind(lux::net::base::endpoint{lux::net::base::localhost, port}));
+        REQUIRE(bind_udp_port(io_context, port)); // The open socket holds the port
+
+        socket.reset();
+        io_context.poll();
+
+        CHECK_FALSE(bind_udp_port(io_context, port));
+        CHECK(handler.data_read_calls.empty());
+    }
+}
+
+LUX_TEST_CASE("udp_socket", "destroys a moved-from socket without asserting", "[io][net]")
+{
+    SECTION("Moved-from udp_socket is destroyed safely")
+    {
+        boost::asio::io_context io_context{};
+        test_udp_socket_handler handler{};
+        const lux::net::base::udp_socket_config config{};
+
+        std::optional<lux::net::udp_socket> socket{};
+        socket.emplace(io_context.get_executor(), handler, config);
+        const lux::net::udp_socket moved_socket{std::move(*socket)};
+        CHECK_NOTHROW(socket.reset());
+    }
 }

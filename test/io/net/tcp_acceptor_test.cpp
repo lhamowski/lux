@@ -133,6 +133,17 @@ void run_until(boost::asio::io_context& io_context,
     }
 }
 
+// Binds a plain socket without SO_REUSEADDR, so it fails while anything else still holds the port
+boost::system::error_code bind_exclusively(boost::asio::io_context& io_context, const std::uint16_t port)
+{
+    boost::asio::ip::tcp::acceptor acceptor{io_context};
+    acceptor.open(boost::asio::ip::tcp::v4());
+
+    boost::system::error_code ec{};
+    acceptor.bind(lux::test::net::make_localhost_endpoint(port), ec);
+    return ec;
+}
+
 // Connects a plain TCP client without TLS; the server-side handshake waits for whatever it sends
 boost::asio::ip::tcp::socket connect_plain_client(boost::asio::io_context& io_context,
                                                   const lux::net::base::endpoint& endpoint)
@@ -465,5 +476,77 @@ LUX_TEST_CASE("ssl_tcp_acceptor",
         CHECK(*read_error); // The server closed the connection
 
         acceptor.close();
+    }
+}
+
+LUX_TEST_CASE("tcp_acceptor", "releases its port when the acceptor is destroyed", "[io][net][tcp][acceptor]")
+{
+    SECTION("Port can be bound again right after destruction without a prior close")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_acceptor_handler handler{};
+        const auto config = create_default_acceptor_config();
+
+        std::optional<lux::net::tcp_acceptor> acceptor{};
+        acceptor.emplace(io_context.get_executor(), handler, config);
+
+        REQUIRE_FALSE(acceptor->listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        const auto endpoint = acceptor->local_endpoint();
+        REQUIRE(endpoint.has_value());
+        REQUIRE(bind_exclusively(io_context, endpoint->port())); // The listening acceptor holds the port
+
+        acceptor.reset();
+        io_context.poll();
+
+        CHECK_FALSE(bind_exclusively(io_context, endpoint->port()));
+        CHECK(handler.accepted_sockets.empty());
+        CHECK(handler.accept_errors.empty());
+    }
+}
+
+LUX_TEST_CASE("ssl_tcp_acceptor", "releases its port when the acceptor is destroyed", "[io][net][tcp][acceptor][ssl]")
+{
+    SECTION("Port can be bound again right after destruction without a prior close")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_acceptor_handler handler{};
+        const auto config = create_default_acceptor_config();
+        auto ssl_context = lux::test::net::create_ssl_server_context();
+
+        std::optional<lux::net::ssl_tcp_acceptor> acceptor{};
+        acceptor.emplace(io_context.get_executor(), handler, config, ssl_context);
+
+        REQUIRE_FALSE(acceptor->listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        const auto endpoint = acceptor->local_endpoint();
+        REQUIRE(endpoint.has_value());
+        REQUIRE(bind_exclusively(io_context, endpoint->port())); // The listening acceptor holds the port
+
+        acceptor.reset();
+        io_context.poll();
+
+        CHECK_FALSE(bind_exclusively(io_context, endpoint->port()));
+        CHECK(handler.accepted_sockets.empty());
+        CHECK(handler.accept_errors.empty());
+    }
+}
+
+LUX_TEST_CASE("tcp_acceptor", "destroys a moved-from acceptor without asserting", "[io][net][tcp][acceptor]")
+{
+    SECTION("Moved-from tcp_acceptor and ssl_tcp_acceptor are destroyed safely")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_acceptor_handler handler{};
+        const auto config = create_default_acceptor_config();
+        auto ssl_context = lux::test::net::create_ssl_server_context();
+
+        std::optional<lux::net::tcp_acceptor> acceptor{};
+        acceptor.emplace(io_context.get_executor(), handler, config);
+        const lux::net::tcp_acceptor moved_acceptor{std::move(*acceptor)};
+        CHECK_NOTHROW(acceptor.reset());
+
+        std::optional<lux::net::ssl_tcp_acceptor> ssl_acceptor{};
+        ssl_acceptor.emplace(io_context.get_executor(), handler, config, ssl_context);
+        const lux::net::ssl_tcp_acceptor moved_ssl_acceptor{std::move(*ssl_acceptor)};
+        CHECK_NOTHROW(ssl_acceptor.reset());
     }
 }

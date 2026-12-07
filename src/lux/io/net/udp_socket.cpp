@@ -302,8 +302,14 @@ udp_socket::udp_socket(boost::asio::any_io_executor exe,
 
 udp_socket::~udp_socket()
 {
-    LUX_ASSERT(impl_, "UDP socket implementation must not be null");
+    if (!impl_)
+    {
+        return; // Moved-from socket
+    }
+
+    // The pending read keeps the impl alive, so the socket must be closed here to release the port
     impl_->clear_handler(); // Clear the handler to avoid dangling pointer
+    impl_->close_immediately();
 }
 
 std::error_code udp_socket::open()
