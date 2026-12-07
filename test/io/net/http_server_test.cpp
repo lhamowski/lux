@@ -19,6 +19,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -216,6 +217,22 @@ LUX_TEST_CASE("http_server", "constructs successfully with SSL context", "[io][n
 
     std::unique_ptr<lux::net::http_server> server;
     REQUIRE_NOTHROW(server = std::make_unique<lux::net::http_server>(config, handler, socket_factory, ssl_context));
+}
+
+LUX_TEST_CASE("http_server", "destroys a moved-from server without asserting", "[io][net][http][server]")
+{
+    SECTION("Moved-from server is destroyed safely")
+    {
+        boost::asio::io_context io_context;
+        lux::net::socket_factory socket_factory{io_context.get_executor()};
+        test_http_server_handler handler;
+        const auto config = create_default_http_server_config();
+
+        std::optional<lux::net::http_server> server{};
+        server.emplace(config, handler, socket_factory);
+        const lux::net::http_server moved_server{std::move(*server)};
+        CHECK_NOTHROW(server.reset());
+    }
 }
 
 LUX_TEST_CASE("http_server", "starts serving on specified endpoint successfully", "[io][net][http][server]")

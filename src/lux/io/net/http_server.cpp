@@ -506,7 +506,11 @@ http_server::http_server(const lux::net::base::http_server_config& config,
 
 http_server::~http_server()
 {
-    LUX_ASSERT(impl_, "HTTP server implementation must not be null");
+    if (!impl_)
+    {
+        return; // Moved-from server
+    }
+
     impl_->detach_external_references();
     impl_->stop();
 }

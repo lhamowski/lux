@@ -19,6 +19,7 @@
 #include <chrono>
 #include <optional>
 #include <functional>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -111,6 +112,17 @@ LUX_TEST_CASE("tcp_inbound_socket", "constructs successfully from accepted socke
     // Clean up
     client_socket.close();
     acceptor.close();
+}
+
+LUX_TEST_CASE("tcp_inbound_socket", "cannot be moved because handler callbacks refer to it", "[io][net][tcp]")
+{
+    SECTION("Plain and SSL inbound sockets are neither move constructible nor move assignable")
+    {
+        static_assert(!std::is_move_constructible_v<lux::net::tcp_inbound_socket>);
+        static_assert(!std::is_move_assignable_v<lux::net::tcp_inbound_socket>);
+        static_assert(!std::is_move_constructible_v<lux::net::ssl_tcp_inbound_socket>);
+        static_assert(!std::is_move_assignable_v<lux::net::ssl_tcp_inbound_socket>);
+    }
 }
 
 LUX_TEST_CASE("tcp_inbound_socket", "succeeds when disconnecting while connected", "[io][net][tcp]")

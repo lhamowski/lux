@@ -19,8 +19,8 @@ public:
 
     tcp_socket(const tcp_socket&) = delete;
     tcp_socket& operator=(const tcp_socket&) = delete;
-    tcp_socket(tcp_socket&&) = default;
-    tcp_socket& operator=(tcp_socket&&) = default;
+    tcp_socket(tcp_socket&&) = delete;
+    tcp_socket& operator=(tcp_socket&&) = delete;
 
 public:
     // lux::net::base::tcp_socket implementation
@@ -49,8 +49,8 @@ public:
 
     ssl_tcp_socket(const ssl_tcp_socket&) = delete;
     ssl_tcp_socket& operator=(const ssl_tcp_socket&) = delete;
-    ssl_tcp_socket(ssl_tcp_socket&&) = default;
-    ssl_tcp_socket& operator=(ssl_tcp_socket&&) = default;
+    ssl_tcp_socket(ssl_tcp_socket&&) = delete;
+    ssl_tcp_socket& operator=(ssl_tcp_socket&&) = delete;
 
 public:
     // lux::net::base::tcp_socket implementation

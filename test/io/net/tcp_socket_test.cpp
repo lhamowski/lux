@@ -22,6 +22,7 @@
 #include <thread>
 #include <chrono>
 #include <functional>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -105,6 +106,17 @@ LUX_TEST_CASE("tcp_socket", "constructs successfully with default configuration"
     CHECK_FALSE(socket->is_connected());
     CHECK_FALSE(socket->local_endpoint().has_value());
     CHECK_FALSE(socket->remote_endpoint().has_value());
+}
+
+LUX_TEST_CASE("tcp_socket", "cannot be moved because handler callbacks refer to it", "[io][net][tcp]")
+{
+    SECTION("Plain and SSL sockets are neither move constructible nor move assignable")
+    {
+        static_assert(!std::is_move_constructible_v<lux::net::tcp_socket>);
+        static_assert(!std::is_move_assignable_v<lux::net::tcp_socket>);
+        static_assert(!std::is_move_constructible_v<lux::net::ssl_tcp_socket>);
+        static_assert(!std::is_move_assignable_v<lux::net::ssl_tcp_socket>);
+    }
 }
 
 LUX_TEST_CASE("tcp_socket", "fails to connect to invalid endpoint", "[io][net][tcp]")
