@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -217,6 +218,17 @@ LUX_TEST_CASE("http_server", "constructs successfully with SSL context", "[io][n
 
     std::unique_ptr<lux::net::http_server> server;
     REQUIRE_NOTHROW(server = std::make_unique<lux::net::http_server>(config, handler, socket_factory, ssl_context));
+}
+
+LUX_TEST_CASE("http_server",
+              "can be move constructed but not move assigned over a live server",
+              "[io][net][http][server]")
+{
+    SECTION("Assignment would drop the old server without stopping it, so it is deleted")
+    {
+        static_assert(std::is_move_constructible_v<lux::net::http_server>);
+        static_assert(!std::is_move_assignable_v<lux::net::http_server>);
+    }
 }
 
 LUX_TEST_CASE("http_server", "destroys a moved-from server without asserting", "[io][net][http][server]")

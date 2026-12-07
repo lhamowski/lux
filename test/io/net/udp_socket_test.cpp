@@ -16,6 +16,7 @@
 #include <thread>
 #include <chrono>
 #include <functional>
+#include <type_traits>
 
 namespace {
 
@@ -472,6 +473,15 @@ LUX_TEST_CASE("udp_socket", "releases its port when the socket is destroyed whil
 
         CHECK_FALSE(bind_udp_port(io_context, port));
         CHECK(handler.data_read_calls.empty());
+    }
+}
+
+LUX_TEST_CASE("udp_socket", "can be move constructed but not move assigned over a live socket", "[io][net]")
+{
+    SECTION("Assignment would drop the old socket without closing it, so it is deleted")
+    {
+        static_assert(std::is_move_constructible_v<lux::net::udp_socket>);
+        static_assert(!std::is_move_assignable_v<lux::net::udp_socket>);
     }
 }
 

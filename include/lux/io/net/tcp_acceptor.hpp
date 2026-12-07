@@ -21,7 +21,7 @@ public:
     tcp_acceptor(const tcp_acceptor&) = delete;
     tcp_acceptor& operator=(const tcp_acceptor&) = delete;
     tcp_acceptor(tcp_acceptor&&) = default;
-    tcp_acceptor& operator=(tcp_acceptor&&) = default;
+    tcp_acceptor& operator=(tcp_acceptor&&) = delete;
 
 public:
     std::error_code listen(const lux::net::base::endpoint& endpoint) override;
@@ -45,7 +45,7 @@ public:
     ssl_tcp_acceptor(const ssl_tcp_acceptor&) = delete;
     ssl_tcp_acceptor& operator=(const ssl_tcp_acceptor&) = delete;
     ssl_tcp_acceptor(ssl_tcp_acceptor&&) = default;
-    ssl_tcp_acceptor& operator=(ssl_tcp_acceptor&&) = default;
+    ssl_tcp_acceptor& operator=(ssl_tcp_acceptor&&) = delete;
 
 public:
     std::error_code listen(const lux::net::base::endpoint& endpoint) override;

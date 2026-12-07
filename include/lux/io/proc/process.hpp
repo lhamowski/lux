@@ -22,7 +22,7 @@ public:
     process(const process&) = delete;
     process& operator=(const process&) = delete;
     process(process&&) = default;
-    process& operator=(process&&) = default;
+    process& operator=(process&&) = delete;
 
 public:
     // lux::proc::base::process implementation

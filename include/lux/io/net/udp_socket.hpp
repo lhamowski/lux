@@ -22,7 +22,7 @@ public:
     udp_socket(const udp_socket&) = delete;
     udp_socket& operator=(const udp_socket&) = delete;
     udp_socket(udp_socket&&) = default;
-    udp_socket& operator=(udp_socket&&) = default;
+    udp_socket& operator=(udp_socket&&) = delete;
 
 public:
     // lux::net::base::udp_socket implementation

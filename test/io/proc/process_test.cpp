@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <filesystem>
+#include <type_traits>
 
 namespace {
 
@@ -65,6 +66,15 @@ void run_io_context_until(boost::asio::io_context& io_ctx, auto predicate, std::
 }
 
 } // namespace
+
+LUX_TEST_CASE("process", "can be move constructed but not move assigned over a live process", "[io][proc]")
+{
+    SECTION("Assignment would drop the old process without terminating it, so it is deleted")
+    {
+        static_assert(std::is_move_constructible_v<lux::proc::process>);
+        static_assert(!std::is_move_assignable_v<lux::proc::process>);
+    }
+}
 
 LUX_TEST_CASE("process", "captures stdout from child process", "[io][proc]")
 {

@@ -30,7 +30,7 @@ public:
     http_server(const http_server&) = delete;
     http_server& operator=(const http_server&) = delete;
     http_server(http_server&&) = default;
-    http_server& operator=(http_server&&) = default;
+    http_server& operator=(http_server&&) = delete;
 
 public:
     // lux::net::base::http_server implementation declarations

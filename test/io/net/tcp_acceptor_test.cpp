@@ -22,6 +22,7 @@
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 
 namespace {
 
@@ -527,6 +528,19 @@ LUX_TEST_CASE("ssl_tcp_acceptor", "releases its port when the acceptor is destro
         CHECK_FALSE(bind_exclusively(io_context, endpoint->port()));
         CHECK(handler.accepted_sockets.empty());
         CHECK(handler.accept_errors.empty());
+    }
+}
+
+LUX_TEST_CASE("tcp_acceptor",
+              "can be move constructed but not move assigned over a live acceptor",
+              "[io][net][tcp][acceptor]")
+{
+    SECTION("Assignment would drop the old acceptor without closing it, so it is deleted")
+    {
+        static_assert(std::is_move_constructible_v<lux::net::tcp_acceptor>);
+        static_assert(!std::is_move_assignable_v<lux::net::tcp_acceptor>);
+        static_assert(std::is_move_constructible_v<lux::net::ssl_tcp_acceptor>);
+        static_assert(!std::is_move_assignable_v<lux::net::ssl_tcp_acceptor>);
     }
 }
 
