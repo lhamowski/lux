@@ -4,6 +4,7 @@
 #include <lux/io/net/base/socket_config.hpp>
 #include <lux/io/net/base/tcp_socket.hpp>
 
+#include <chrono>
 #include <memory>
 #include <system_error>
 
@@ -27,6 +28,12 @@ struct tcp_acceptor_config
      * This structure holds various buffer-related settings for the TCP socket.
      */
     lux::net::base::socket_buffer_config socket_buffer{};
+
+    /**
+     * SSL only: how long an accepted client has to complete the SSL handshake. When it expires, the client is
+     * disconnected and on_accept_error is reported with std::errc::timed_out.
+     */
+    std::chrono::milliseconds ssl_handshake_timeout{10000};
 };
 
 /**
@@ -53,9 +60,9 @@ public:
     virtual std::error_code close() = 0;
 
     /**
-    * Gets the local endpoint of the acceptor.
-    * @return The local endpoint if started, otherwise std::nullopt.
-    */
+     * Gets the local endpoint of the acceptor.
+     * @return The local endpoint if started, otherwise std::nullopt.
+     */
     virtual std::optional<lux::net::base::endpoint> local_endpoint() const = 0;
 };
 

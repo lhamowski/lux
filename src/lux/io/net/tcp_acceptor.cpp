@@ -7,8 +7,10 @@
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/stream.hpp>
+#include <boost/asio/steady_timer.hpp>
 
 #include <memory>
+#include <optional>
 #include <system_error>
 
 namespace lux::net {
@@ -110,6 +112,11 @@ protected:
                                                                  boost::asio::ip::tcp::socket socket) {
             self->on_accepted(ec, lux::move(socket));
         });
+    }
+
+    bool is_listening() const
+    {
+        return acceptor_.is_open();
     }
 
 private:
@@ -231,35 +238,77 @@ public:
 public:
     void on_socket_accepted(boost::asio::ip::tcp::socket&& socket)
     {
-        // We want to call on_accepted only after the SSL handshake is complete.
-        LUX_ASSERT(!temp_stream_.has_value(), "Temporary SSL stream must be empty before starting handshake");
+        // on_accepted is reported only after the SSL handshake completes. Handshakes run concurrently, so a slow or
+        // failing client never holds up the accept loop.
+        start_handshake(lux::move(socket));
 
-        temp_stream_.emplace(lux::move(socket), ssl_context_);
-        handshake();
+        // Continue accepting new connections
+        accept();
     }
 
 private:
-    void handshake()
+    // State of one accepted connection until its SSL handshake completes
+    struct pending_handshake
     {
-        LUX_ASSERT(temp_stream_.has_value(), "Temporary SSL stream must be set before starting handshake");
+        pending_handshake(boost::asio::ip::tcp::socket&& socket, lux::net::base::ssl_context& ssl_context)
+            : stream{lux::move(socket), ssl_context}, timer{stream.get_executor()}
+        {
+        }
 
-        temp_stream_->async_handshake(
-            boost::asio::ssl::stream_base::server,
-            [self = shared_from_base()](const auto& ec) { self->on_handshake_completed(ec); });
+        boost::asio::ssl::stream<boost::asio::ip::tcp::socket> stream;
+        boost::asio::steady_timer timer;
+        bool timed_out{false};
+    };
+
+private:
+    void start_handshake(boost::asio::ip::tcp::socket&& socket)
+    {
+        const auto pending = std::make_shared<pending_handshake>(lux::move(socket), ssl_context_);
+
+        // The timer holds only a weak reference, so it does not keep the pending handshake alive
+        pending->timer.expires_after(config_.ssl_handshake_timeout);
+        pending->timer.async_wait(
+            [weak_pending = std::weak_ptr<pending_handshake>{pending}](const boost::system::error_code& ec) {
+                if (ec == boost::asio::error::operation_aborted)
+                {
+                    return;
+                }
+
+                const auto locked_pending = weak_pending.lock();
+                if (!locked_pending)
+                {
+                    return;
+                }
+
+                // Closing the socket completes the pending handshake with an error
+                locked_pending->timed_out = true;
+                boost::system::error_code ignored_ec{};
+                locked_pending->stream.lowest_layer().close(ignored_ec);
+            });
+
+        pending->stream.async_handshake(boost::asio::ssl::stream_base::server,
+                                        [self = shared_from_base(), pending](const boost::system::error_code& ec) {
+                                            self->on_handshake_completed(ec, *pending);
+                                        });
     }
 
-    void on_handshake_completed(const boost::system::error_code& ec)
+    void on_handshake_completed(const boost::system::error_code& ec, pending_handshake& pending)
     {
-        if (ec)
-        {
-            if (ec == boost::asio::error::operation_aborted)
-            {
-                return;
-            }
+        pending.timer.cancel();
 
+        if (!is_listening())
+        {
+            // The acceptor was closed during the handshake; dropping the stream closes the connection
+            return;
+        }
+
+        // A timeout that fired while a successful handshake was queued has already closed the socket
+        if (ec || pending.timed_out)
+        {
             if (handler_)
             {
-                handler_->on_accept_error(ec);
+                handler_->on_accept_error(pending.timed_out ? std::make_error_code(std::errc::timed_out)
+                                                            : std::error_code{ec});
             }
 
             return;
@@ -267,30 +316,17 @@ private:
 
         if (handler_)
         {
-            LUX_ASSERT(temp_stream_.has_value(), "Temporary SSL stream must be set after handshake completion");
-
-            const lux::net::base::tcp_inbound_socket_config socket_config = {
+            const lux::net::base::tcp_inbound_socket_config socket_config{
                 .buffer = config_.socket_buffer,
             };
 
-            auto ssl_socket = std::make_unique<lux::net::ssl_tcp_inbound_socket>(lux::move(*temp_stream_),
-                                                                                 socket_config);
-            
-            // Reset the temporary stream optional after moving it to the inbound socket
-            temp_stream_.reset();
-
-            handler_->on_accepted(lux::move(ssl_socket));
+            handler_->on_accepted(
+                std::make_unique<lux::net::ssl_tcp_inbound_socket>(lux::move(pending.stream), socket_config));
         }
-
-        // Continue accepting new connections
-        accept();
     }
 
 private:
     lux::net::base::ssl_context& ssl_context_;
-
-    // Temporary SSL stream for handshake - after handshake, it will be moved to the inbound socket
-    std::optional<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>> temp_stream_;
 };
 
 ssl_tcp_acceptor::ssl_tcp_acceptor(boost::asio::any_io_executor exe,

@@ -11,10 +11,17 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ssl/stream.hpp>
+#include <boost/asio/write.hpp>
 
 #include <vector>
 #include <memory>
 #include <chrono>
+#include <array>
+#include <functional>
+#include <optional>
+#include <string_view>
+#include <system_error>
 
 namespace {
 
@@ -32,6 +39,7 @@ public:
 
     void on_accept_error(const std::error_code& ec) override
     {
+        accept_errors.push_back(ec);
         if (on_accept_error_callback)
         {
             on_accept_error_callback(ec);
@@ -39,6 +47,7 @@ public:
     }
 
     std::vector<lux::net::base::tcp_inbound_socket_ptr> accepted_sockets;
+    std::vector<std::error_code> accept_errors;
     std::function<void()> on_accepted_callback;
     std::function<void(const std::error_code&)> on_accept_error_callback;
 };
@@ -111,6 +120,51 @@ std::uint16_t get_available_port(boost::asio::io_context& io_context)
     temp_acceptor.close();
     return port;
 }
+
+void run_until(boost::asio::io_context& io_context,
+               const std::function<bool()>& predicate,
+               const std::chrono::milliseconds timeout)
+{
+    io_context.restart();
+    const auto start = std::chrono::steady_clock::now();
+    while (!predicate() && std::chrono::steady_clock::now() - start < timeout)
+    {
+        io_context.run_for(std::chrono::milliseconds{10});
+    }
+}
+
+// Connects a plain TCP client without TLS; the server-side handshake waits for whatever it sends
+boost::asio::ip::tcp::socket connect_plain_client(boost::asio::io_context& io_context,
+                                                  const lux::net::base::endpoint& endpoint)
+{
+    boost::asio::ip::tcp::socket socket{io_context};
+    socket.connect(lux::test::net::make_localhost_endpoint(endpoint.port()));
+    return socket;
+}
+
+// Connects a TLS client and starts its handshake; handshake_completed() turns true once it succeeds
+class test_tls_client
+{
+public:
+    test_tls_client(boost::asio::io_context& io_context, const lux::net::base::endpoint& endpoint)
+        : ssl_context_{lux::test::net::create_ssl_client_context()}, stream_{io_context, ssl_context_}
+    {
+        stream_.lowest_layer().connect(lux::test::net::make_localhost_endpoint(endpoint.port()));
+        stream_.async_handshake(boost::asio::ssl::stream_base::client,
+                                [this](const boost::system::error_code& ec) { handshake_completed_ = !ec; });
+    }
+
+public:
+    bool handshake_completed() const
+    {
+        return handshake_completed_;
+    }
+
+private:
+    boost::asio::ssl::context ssl_context_;
+    boost::asio::ssl::stream<boost::asio::ip::tcp::socket> stream_;
+    bool handshake_completed_{false};
+};
 
 } // namespace
 
@@ -290,4 +344,126 @@ LUX_TEST_CASE("ssl_tcp_acceptor", "accepts incoming SSL connection successfully"
 
     CHECK(second_socket_handler.connected_calls == 0);
     CHECK(second_socket_handler.disconnected_calls == 1);
+}
+
+LUX_TEST_CASE("ssl_tcp_acceptor",
+              "keeps accepting connections after a client fails the handshake",
+              "[io][net][tcp][acceptor][ssl]")
+{
+    SECTION("Plain HTTP request is reported as an accept error and a later TLS client is accepted")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_acceptor_handler acceptor_handler{};
+        const auto acceptor_config = create_default_acceptor_config();
+        auto server_ssl_context = lux::test::net::create_ssl_server_context();
+        lux::net::ssl_tcp_acceptor acceptor{io_context.get_executor(),
+                                            acceptor_handler,
+                                            acceptor_config,
+                                            server_ssl_context};
+
+        REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        const auto endpoint = acceptor.local_endpoint();
+        REQUIRE(endpoint.has_value());
+
+        auto plain_client = connect_plain_client(io_context, *endpoint);
+        constexpr std::string_view http_request{"GET / HTTP/1.1\r\n\r\n"};
+        boost::asio::write(plain_client, boost::asio::buffer(http_request));
+
+        run_until(io_context, [&] { return !acceptor_handler.accept_errors.empty(); }, std::chrono::seconds{2});
+        REQUIRE(acceptor_handler.accept_errors.size() == 1);
+        CHECK(acceptor_handler.accepted_sockets.empty());
+
+        test_tls_client tls_client{io_context, *endpoint};
+        run_until(
+            io_context,
+            [&] { return tls_client.handshake_completed() && !acceptor_handler.accepted_sockets.empty(); },
+            std::chrono::seconds{2});
+
+        CHECK(tls_client.handshake_completed());
+        CHECK(acceptor_handler.accepted_sockets.size() == 1);
+        CHECK(acceptor_handler.accept_errors.size() == 1);
+
+        acceptor.close();
+    }
+}
+
+LUX_TEST_CASE("ssl_tcp_acceptor",
+              "completes other handshakes while a client stays silent",
+              "[io][net][tcp][acceptor][ssl]")
+{
+    SECTION("TLS client is accepted while an earlier client has sent nothing")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_acceptor_handler acceptor_handler{};
+        const auto acceptor_config = create_default_acceptor_config();
+        auto server_ssl_context = lux::test::net::create_ssl_server_context();
+        lux::net::ssl_tcp_acceptor acceptor{io_context.get_executor(),
+                                            acceptor_handler,
+                                            acceptor_config,
+                                            server_ssl_context};
+
+        REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        const auto endpoint = acceptor.local_endpoint();
+        REQUIRE(endpoint.has_value());
+
+        const auto silent_client = connect_plain_client(io_context, *endpoint);
+        test_tls_client tls_client{io_context, *endpoint};
+
+        run_until(
+            io_context,
+            [&] { return tls_client.handshake_completed() && !acceptor_handler.accepted_sockets.empty(); },
+            std::chrono::seconds{2});
+
+        CHECK(tls_client.handshake_completed());
+        CHECK(acceptor_handler.accepted_sockets.size() == 1);
+        CHECK(acceptor_handler.accept_errors.empty()); // The silent client is still within its handshake timeout
+
+        acceptor.close();
+    }
+}
+
+LUX_TEST_CASE("ssl_tcp_acceptor",
+              "reports timed_out for a client that does not finish the handshake",
+              "[io][net][tcp][acceptor][ssl]")
+{
+    SECTION("Silent client is disconnected and reported once ssl_handshake_timeout expires")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_acceptor_handler acceptor_handler{};
+        auto acceptor_config = create_default_acceptor_config();
+        acceptor_config.ssl_handshake_timeout = std::chrono::milliseconds{200};
+        auto server_ssl_context = lux::test::net::create_ssl_server_context();
+        lux::net::ssl_tcp_acceptor acceptor{io_context.get_executor(),
+                                            acceptor_handler,
+                                            acceptor_config,
+                                            server_ssl_context};
+
+        REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        const auto endpoint = acceptor.local_endpoint();
+        REQUIRE(endpoint.has_value());
+
+        auto silent_client = connect_plain_client(io_context, *endpoint);
+        std::array<char, 16> read_buffer{};
+        std::optional<boost::system::error_code> read_error{};
+        silent_client.async_read_some(boost::asio::buffer(read_buffer),
+                                      [&](const boost::system::error_code& ec, std::size_t) { read_error = ec; });
+
+        const auto start = std::chrono::steady_clock::now();
+        run_until(
+            io_context,
+            [&] { return !acceptor_handler.accept_errors.empty() && read_error.has_value(); },
+            std::chrono::seconds{3});
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        REQUIRE(acceptor_handler.accept_errors.size() == 1);
+        CHECK(acceptor_handler.accept_errors.front() == std::errc::timed_out);
+        CHECK(elapsed >= std::chrono::milliseconds{150});
+        CHECK(elapsed < std::chrono::seconds{2});
+        CHECK(acceptor_handler.accepted_sockets.empty());
+
+        REQUIRE(read_error.has_value());
+        CHECK(*read_error); // The server closed the connection
+
+        acceptor.close();
+    }
 }
