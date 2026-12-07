@@ -127,7 +127,8 @@ jobs:
 
   build-and-test-windows-msvc-release:
     name: Build and test (windows-msvc-release)
-    runs-on: windows-latest
+    # Pinned: windows-latest moved to an image with Visual Studio 2026 only, and this job builds with Visual Studio 2022
+    runs-on: windows-2022
 
     steps:
       - name: Checkout repo
