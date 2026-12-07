@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <iostream>
 #include <string>
 
@@ -31,6 +33,24 @@ int main(int argc, char* argv[])
     {
         std::cout << "stdout line" << std::flush;
         std::cerr << "stderr line" << std::flush;
+        return 0;
+    }
+
+    if (command == "flood")
+    {
+        // Writes more than a pipe buffer holds and exits at once, so the tail is still in the pipe at exit
+        const std::size_t total_size{argc > 2 ? std::stoul(argv[2]) : 1024 * 1024};
+        const std::string chunk(4096, 'x');
+
+        std::size_t written{0};
+        while (written < total_size)
+        {
+            const std::size_t size{std::min(chunk.size(), total_size - written)};
+            std::cout.write(chunk.data(), static_cast<std::streamsize>(size));
+            written += size;
+        }
+
+        std::cout << std::flush;
         return 0;
     }
 

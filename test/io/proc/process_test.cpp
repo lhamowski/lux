@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <filesystem>
+#include <thread>
 #include <type_traits>
 
 namespace {
@@ -33,10 +34,16 @@ public:
     {
         this->exit_code = code;
         exit_called = true;
+        stdout_size_at_exit = stdout_data.size();
     }
 
     void on_process_stdout(std::string_view out) override
     {
+        if (exit_called)
+        {
+            ++stdout_calls_after_exit;
+        }
+
         stdout_data += out;
     }
 
@@ -47,6 +54,8 @@ public:
 
     bool exit_called{false};
     int exit_code{-1};
+    std::size_t stdout_size_at_exit{0};
+    std::size_t stdout_calls_after_exit{0};
     std::string stdout_data;
     std::string stderr_data;
     std::vector<std::string> errors;
@@ -90,6 +99,54 @@ LUX_TEST_CASE("process", "captures stdout from child process", "[io][proc]")
     CHECK(handler.exit_code == 0);
     CHECK(handler.stdout_data == "test stdout message");
     CHECK(handler.stderr_data.empty());
+}
+
+LUX_TEST_CASE("process", "delivers all stdout written right before the child exits", "[io][proc]")
+{
+    SECTION("Output still in the pipe when the child exits arrives in full")
+    {
+        // More than one 8 KB read, and small enough for the child to exit without waiting for us
+        constexpr std::size_t output_size{12 * 1024};
+
+        boost::asio::io_context io_ctx{};
+        test_process_handler handler{};
+
+        lux::proc::process proc{io_ctx.get_executor(), handler, test_helper_path};
+        REQUIRE(proc.start({"flood", std::to_string(output_size)}));
+        std::this_thread::sleep_for(std::chrono::milliseconds{500}); // The child exits with output still in the pipe
+
+        run_io_context_until(io_ctx, [&] { return handler.exit_called; }, std::chrono::seconds{10});
+
+        REQUIRE(handler.exit_called);
+        CHECK(handler.exit_code == 0);
+        CHECK(handler.stdout_data.size() == output_size);
+        CHECK(handler.errors.empty());
+    }
+}
+
+LUX_TEST_CASE("process", "reports exit only after all output has been delivered", "[io][proc]")
+{
+    SECTION("Exit callback sees the complete output and no output follows it")
+    {
+        // More than one 8 KB read, and small enough for the child to exit without waiting for us
+        constexpr std::size_t output_size{12 * 1024};
+
+        boost::asio::io_context io_ctx{};
+        test_process_handler handler{};
+
+        lux::proc::process proc{io_ctx.get_executor(), handler, test_helper_path};
+        REQUIRE(proc.start({"flood", std::to_string(output_size)}));
+        std::this_thread::sleep_for(std::chrono::milliseconds{500}); // The child exits with output still in the pipe
+
+        run_io_context_until(io_ctx, [&] { return handler.exit_called; }, std::chrono::seconds{10});
+        REQUIRE(handler.exit_called);
+
+        io_ctx.restart();
+        io_ctx.run_for(std::chrono::milliseconds{200});
+
+        CHECK(handler.stdout_size_at_exit == output_size);
+        CHECK(handler.stdout_calls_after_exit == 0);
+    }
 }
 
 LUX_TEST_CASE("process", "captures stderr from child process", "[io][proc]")

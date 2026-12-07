@@ -4,6 +4,7 @@
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/readable_pipe.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/process/v2/process.hpp>
 #include <boost/process/v2/stdio.hpp>
 #include <boost/system/error_code.hpp>
@@ -14,6 +15,7 @@
 #include <boost/process.hpp>
 #endif
 
+#include <chrono>
 #include <cstddef>
 #include <format>
 #include <optional>
@@ -22,6 +24,9 @@ namespace {
 
 constexpr std::size_t stdout_buffer_size = 8 * 1024; // 8 KB standard output read buffer size
 constexpr std::size_t stderr_buffer_size = 1024;     // 1 KB standard error read buffer size
+
+// How long to wait for the pipes to reach EOF after the child exits before reporting the exit anyway
+constexpr std::chrono::seconds pipe_drain_timeout{1};
 } // namespace
 
 namespace lux::proc {
@@ -30,7 +35,12 @@ class process::impl : public std::enable_shared_from_this<impl>
 {
 public:
     impl(boost::asio::any_io_executor executor, lux::proc::base::process_handler& handler, const std::string& exe_path)
-        : executor_{executor}, handler_{&handler}, exe_path_{exe_path}, stdout_pipe_{executor}, stderr_pipe_{executor}
+        : executor_{executor},
+          handler_{&handler},
+          exe_path_{exe_path},
+          stdout_pipe_{executor},
+          stderr_pipe_{executor},
+          drain_timer_{executor}
     {
         stdout_read_buffer_.resize(stdout_buffer_size);
         stderr_read_buffer_.resize(stderr_buffer_size);
@@ -67,31 +77,16 @@ public:
             return lux::err("Failed to start process (exe={}, err={})", exe_path_, ex.what());
         }
 
+        exit_code_.reset();
+        stdout_drained_ = false;
+        stderr_drained_ = false;
+        exit_reported_ = false;
+
         read_stdout();
         read_stderr();
 
         process_->async_wait([self = this->shared_from_this()](const auto& ec, int exit_code) {
-            boost::system::error_code ignored_ec;
-            self->stdout_pipe_.close(ignored_ec);
-            self->stderr_pipe_.close(ignored_ec);
-
-            if (ec == boost::asio::error::operation_aborted)
-            {
-                return;
-            }
-
-            if (ec)
-            {
-                if (self->handler_)
-                {
-                    self->handler_->on_process_error(
-                        std::format("Error waiting for process exit (err={})", ec.message()));
-                }
-            }
-            else
-            {
-                self->on_process_exit(exit_code);
-            }
+            self->on_process_exited(ec, exit_code);
         });
 
         return lux::ok();
@@ -125,8 +120,8 @@ public:
             process_->terminate(ignored_ec);
         }
 
-        stdout_pipe_.close(ignored_ec);
-        stderr_pipe_.close(ignored_ec);
+        drain_timer_.cancel();
+        close_pipes();
     }
 
     void detach_external_references()
@@ -163,18 +158,21 @@ private:
 private:
     void on_stdout_read(const boost::system::error_code& ec, std::size_t bytes_transferred)
     {
-        if (ec == boost::asio::error::operation_aborted || ec == boost::asio::error::broken_pipe ||
-            ec == boost::asio::error::eof)
+        if (ec == boost::asio::error::operation_aborted)
         {
             return;
         }
 
         if (ec)
         {
-            if (handler_)
+            // The child closes its end of the pipe when it exits, so EOF means all its output has been read
+            if (ec != boost::asio::error::broken_pipe && ec != boost::asio::error::eof && handler_)
             {
                 handler_->on_process_error(std::format("Error reading from stdout (err={})", ec.message()));
             }
+
+            stdout_drained_ = true;
+            report_exit_when_drained();
             return;
         }
 
@@ -188,18 +186,21 @@ private:
 
     void on_stderr_read(const boost::system::error_code& ec, std::size_t bytes_transferred)
     {
-        if (ec == boost::asio::error::operation_aborted || ec == boost::asio::error::broken_pipe ||
-            ec == boost::asio::error::eof)
+        if (ec == boost::asio::error::operation_aborted)
         {
             return;
         }
 
         if (ec)
         {
-            if (handler_)
+            // The child closes its end of the pipe when it exits, so EOF means all its output has been read
+            if (ec != boost::asio::error::broken_pipe && ec != boost::asio::error::eof && handler_)
             {
                 handler_->on_process_error(std::format("Error reading from stderr (err={})", ec.message()));
             }
+
+            stderr_drained_ = true;
+            report_exit_when_drained();
             return;
         }
 
@@ -212,13 +213,65 @@ private:
     }
 
 private:
-    void on_process_exit(int exit_code)
+    void on_process_exited(const boost::system::error_code& ec, const int exit_code)
     {
+        if (ec == boost::asio::error::operation_aborted)
+        {
+            return;
+        }
+
+        if (ec)
+        {
+            close_pipes();
+            if (handler_)
+            {
+                handler_->on_process_error(std::format("Error waiting for process exit (err={})", ec.message()));
+            }
+            return;
+        }
+
         process_.reset();
+        exit_code_ = exit_code;
+
+        // Output written right before the exit may still be in the pipes, so the exit is reported once both are
+        // read to the end. A grandchild that inherited the pipes can keep them open, so the wait is bounded.
+        drain_timer_.expires_after(pipe_drain_timeout);
+        drain_timer_.async_wait([self = this->shared_from_this()](const boost::system::error_code& timer_ec) {
+            if (timer_ec == boost::asio::error::operation_aborted)
+            {
+                return;
+            }
+
+            self->stdout_drained_ = true;
+            self->stderr_drained_ = true;
+            self->close_pipes();
+            self->report_exit_when_drained();
+        });
+
+        report_exit_when_drained();
+    }
+
+    void report_exit_when_drained()
+    {
+        if (!exit_code_.has_value() || !stdout_drained_ || !stderr_drained_ || exit_reported_)
+        {
+            return;
+        }
+
+        exit_reported_ = true;
+        drain_timer_.cancel();
+
         if (handler_)
         {
-            handler_->on_process_exit(exit_code);
+            handler_->on_process_exit(*exit_code_);
         }
+    }
+
+    void close_pipes()
+    {
+        boost::system::error_code ignored_ec{};
+        stdout_pipe_.close(ignored_ec);
+        stderr_pipe_.close(ignored_ec);
     }
 
 private:
@@ -230,6 +283,13 @@ private:
     boost::asio::readable_pipe stdout_pipe_;
     boost::asio::readable_pipe stderr_pipe_;
     mutable std::optional<boost::process::v2::process> process_;
+
+private:
+    boost::asio::steady_timer drain_timer_;
+    std::optional<int> exit_code_{};
+    bool stdout_drained_{false};
+    bool stderr_drained_{false};
+    bool exit_reported_{false};
 
 private:
     std::vector<char> stdout_read_buffer_;
