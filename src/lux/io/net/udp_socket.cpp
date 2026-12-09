@@ -97,7 +97,8 @@ public:
             return {}; // No error, already closed or closing
         }
 
-        if (pending_packets_.empty())
+        // The in-flight packet is no longer in the queue, so an empty queue alone does not mean everything was sent
+        if (pending_packets_.empty() && !send_in_progress_)
         {
             return close_immediately();
         }

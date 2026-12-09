@@ -271,6 +271,35 @@ LUX_TEST_CASE("udp_socket", "queues multiple send operations correctly", "[io][n
     io_context.run_for(std::chrono::milliseconds(300));
 }
 
+LUX_TEST_CASE("udp_socket", "sends the in-flight packet before a graceful close completes", "[io][net]")
+{
+    boost::asio::io_context io_context;
+    test_udp_socket_handler handler;
+    const lux::net::base::udp_socket_config config{};
+    lux::net::udp_socket socket{io_context.get_executor(), handler, config};
+
+    boost::asio::ip::udp::socket receiver{
+        io_context,
+        boost::asio::ip::udp::endpoint{boost::asio::ip::make_address("127.0.0.1"), 0}};
+    const lux::net::base::endpoint target{lux::net::base::localhost, receiver.local_endpoint().port()};
+
+    const std::array<std::byte, 3> data{std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
+
+    SECTION("Graceful close right after a single send reports the packet as sent")
+    {
+        REQUIRE_FALSE(socket.open());
+        socket.send(target, std::span<const std::byte>{data});
+
+        REQUIRE_FALSE(socket.close(true));
+
+        io_context.run_for(std::chrono::milliseconds(200));
+
+        REQUIRE(handler.data_sent_calls.size() == 1);
+        CHECK(handler.data_sent_calls.front().second == std::vector<std::byte>(data.begin(), data.end()));
+        CHECK_FALSE(socket.is_open());
+    }
+}
+
 LUX_TEST_CASE("udp_socket", "invokes error callback on send failure", "[io][net]")
 {
     boost::asio::io_context io_context;
