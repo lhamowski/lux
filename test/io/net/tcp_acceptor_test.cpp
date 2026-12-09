@@ -480,6 +480,79 @@ LUX_TEST_CASE("ssl_tcp_acceptor",
     }
 }
 
+namespace {
+
+class test_inbound_socket_handler : public lux::net::base::tcp_inbound_socket_handler
+{
+public:
+    void on_disconnected(lux::net::base::tcp_inbound_socket& socket, const std::error_code& ec) override
+    {
+        std::ignore = socket;
+        disconnected_calls.emplace_back(ec);
+    }
+
+    void on_data_read(lux::net::base::tcp_inbound_socket& socket, const std::span<const std::byte>& data) override
+    {
+        std::ignore = socket;
+        std::ignore = data;
+    }
+
+    void on_data_sent(lux::net::base::tcp_inbound_socket& socket, const std::span<const std::byte>& data) override
+    {
+        std::ignore = socket;
+        std::ignore = data;
+    }
+
+    std::vector<std::error_code> disconnected_calls;
+};
+
+} // namespace
+
+LUX_TEST_CASE("ssl_tcp_acceptor",
+              "applies its SSL shutdown timeout to the connections it accepts",
+              "[io][net][tcp][acceptor][ssl]")
+{
+    boost::asio::io_context io_context{};
+
+    test_tcp_acceptor_handler acceptor_handler{};
+    auto acceptor_config = create_default_acceptor_config();
+    acceptor_config.ssl_shutdown_timeout = std::chrono::milliseconds{200};
+    auto server_ssl_context = lux::test::net::create_ssl_server_context();
+    lux::net::ssl_tcp_acceptor acceptor{io_context.get_executor(),
+                                        acceptor_handler,
+                                        acceptor_config,
+                                        server_ssl_context};
+
+    REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+    const auto ep = acceptor.local_endpoint();
+    REQUIRE(ep.has_value());
+
+    SECTION("Disconnect from a client that never answers close_notify ends after the configured timeout")
+    {
+        test_tls_client client{io_context, *ep}; // Completes the handshake, then never reads
+        run_until(
+            io_context,
+            [&] { return client.handshake_completed() && !acceptor_handler.accepted_sockets.empty(); },
+            std::chrono::seconds{2});
+        REQUIRE(acceptor_handler.accepted_sockets.size() == 1);
+
+        test_inbound_socket_handler socket_handler{};
+        auto& accepted_socket = *acceptor_handler.accepted_sockets.front();
+        accepted_socket.set_handler(socket_handler);
+
+        const auto start = std::chrono::steady_clock::now();
+        REQUIRE_FALSE(accepted_socket.disconnect(false));
+        run_until(io_context, [&] { return !socket_handler.disconnected_calls.empty(); }, std::chrono::seconds{3});
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        REQUIRE(socket_handler.disconnected_calls.size() == 1);
+        CHECK(elapsed >= std::chrono::milliseconds{150});
+        CHECK(elapsed < std::chrono::seconds{2}); // Well below the 5 s default
+    }
+
+    acceptor.close();
+}
+
 LUX_TEST_CASE("tcp_acceptor", "releases its port when the acceptor is destroyed", "[io][net][tcp][acceptor]")
 {
     SECTION("Port can be bound again right after destruction without a prior close")

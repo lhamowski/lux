@@ -159,6 +159,16 @@ private:
     }
 
 protected:
+    lux::net::base::tcp_inbound_socket_config make_socket_config() const
+    {
+        return lux::net::base::tcp_inbound_socket_config{
+            .buffer = config_.socket_buffer,
+            .graceful_disconnect_timeout = config_.graceful_disconnect_timeout,
+            .ssl_shutdown_timeout = config_.ssl_shutdown_timeout,
+        };
+    }
+
+protected:
     lux::net::base::tcp_acceptor_handler* handler_{nullptr};
     lux::net::base::tcp_acceptor_config config_{};
 
@@ -181,11 +191,8 @@ public:
     {
         if (handler_)
         {
-            const auto socket_config = lux::net::base::tcp_inbound_socket_config{
-                .buffer = config_.socket_buffer,
-            };
-
-            handler_->on_accepted(std::make_unique<lux::net::tcp_inbound_socket>(lux::move(socket), socket_config));
+            handler_->on_accepted(
+                std::make_unique<lux::net::tcp_inbound_socket>(lux::move(socket), make_socket_config()));
         }
 
         // Continue accepting new connections
@@ -322,12 +329,8 @@ private:
 
         if (handler_)
         {
-            const lux::net::base::tcp_inbound_socket_config socket_config{
-                .buffer = config_.socket_buffer,
-            };
-
             handler_->on_accepted(
-                std::make_unique<lux::net::ssl_tcp_inbound_socket>(lux::move(pending.stream), socket_config));
+                std::make_unique<lux::net::ssl_tcp_inbound_socket>(lux::move(pending.stream), make_socket_config()));
         }
     }
 

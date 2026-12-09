@@ -30,6 +30,18 @@ struct tcp_acceptor_config
     lux::net::base::socket_buffer_config socket_buffer{};
 
     /**
+     * How long disconnect(true) on an accepted connection may take to send the queued data. See
+     * tcp_inbound_socket_config::graceful_disconnect_timeout.
+     */
+    std::chrono::milliseconds graceful_disconnect_timeout{5000};
+
+    /**
+     * SSL only: how long an accepted connection waits for the peer's close_notify when it disconnects. See
+     * tcp_inbound_socket_config::ssl_shutdown_timeout.
+     */
+    std::chrono::milliseconds ssl_shutdown_timeout{5000};
+
+    /**
      * SSL only: how long an accepted client has to complete the SSL handshake. When it expires, the client is
      * disconnected and on_accept_error is reported with std::errc::timed_out.
      */
