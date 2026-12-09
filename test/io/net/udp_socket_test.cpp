@@ -300,6 +300,51 @@ LUX_TEST_CASE("udp_socket", "sends the in-flight packet before a graceful close 
     }
 }
 
+LUX_TEST_CASE("udp_socket", "keeps sends sequential when sending from the sent callback", "[io][net]")
+{
+    boost::asio::io_context io_context;
+    test_udp_socket_handler handler;
+    const lux::net::base::udp_socket_config config{};
+    lux::net::udp_socket socket{io_context.get_executor(), handler, config};
+
+    boost::asio::ip::udp::socket receiver{
+        io_context,
+        boost::asio::ip::udp::endpoint{boost::asio::ip::make_address("127.0.0.1"), 0}};
+    const lux::net::base::endpoint target{lux::net::base::localhost, receiver.local_endpoint().port()};
+
+    const std::array<std::byte, 1> first{std::byte{'1'}};
+    const std::array<std::byte, 1> second{std::byte{'2'}};
+    const std::array<std::byte, 1> third{std::byte{'3'}};
+
+    SECTION("Packet sent from the callback goes out after the already queued one")
+    {
+        REQUIRE_FALSE(socket.open());
+
+        handler.on_data_sent_callback = [&](const auto&, const auto&) {
+            if (handler.data_sent_calls.size() == 1)
+            {
+                socket.send(target, std::span<const std::byte>{third});
+            }
+            else if (handler.data_sent_calls.size() == 3)
+            {
+                io_context.stop();
+            }
+        };
+
+        socket.send(target, std::span<const std::byte>{first});
+        socket.send(target, std::span<const std::byte>{second});
+
+        io_context.run_for(std::chrono::milliseconds(300));
+
+        REQUIRE(handler.data_sent_calls.size() == 3);
+        CHECK(handler.data_sent_calls[0].second == std::vector<std::byte>(first.begin(), first.end()));
+        CHECK(handler.data_sent_calls[1].second == std::vector<std::byte>(second.begin(), second.end()));
+        CHECK(handler.data_sent_calls[2].second == std::vector<std::byte>(third.begin(), third.end()));
+    }
+
+    socket.close(false);
+}
+
 LUX_TEST_CASE("udp_socket", "invokes error callback on send failure", "[io][net]")
 {
     boost::asio::io_context io_context;

@@ -262,6 +262,11 @@ private:
             }
         }
 
+        if (send_in_progress_)
+        {
+            return; // The handler sent a packet from the callback, which already started the next send
+        }
+
         if (!pending_packets_.empty())
         {
             send_next_packet();
