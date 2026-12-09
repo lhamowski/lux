@@ -421,6 +421,58 @@ LUX_TEST_CASE("tcp_inbound_socket", "sends pending data when disconnecting grace
     acceptor.close();
 }
 
+LUX_TEST_CASE("tcp_inbound_socket",
+              "reports timed_out when a graceful disconnect cannot flush to the peer",
+              "[io][net][tcp]")
+{
+    boost::asio::io_context io_context{};
+    test_tcp_inbound_socket_handler handler{};
+    auto config = create_default_config();
+    config.graceful_disconnect_timeout = std::chrono::milliseconds{200};
+
+    boost::asio::ip::tcp::acceptor acceptor{io_context, boost::asio::ip::tcp::endpoint{boost::asio::ip::tcp::v4(), 0}};
+    const auto server_port = acceptor.local_endpoint().port();
+
+    boost::asio::ip::tcp::socket client_socket{io_context};
+    boost::asio::ip::tcp::socket accepted_socket{io_context};
+
+    bool accepted{false};
+    acceptor.async_accept(accepted_socket, [&](const boost::system::error_code& ec) { accepted = !ec; });
+    client_socket.async_connect(lux::test::net::make_localhost_endpoint(server_port),
+                                [](const boost::system::error_code&) {});
+
+    io_context.run_for(std::chrono::milliseconds{200});
+    REQUIRE(accepted);
+
+    lux::net::tcp_inbound_socket inbound_socket{lux::move(accepted_socket), config};
+    inbound_socket.set_handler(handler);
+
+    SECTION("Peer that never reads gets the connection closed once the timeout expires")
+    {
+        // Far more than the loopback socket buffers hold, so the write can't finish while the client doesn't read
+        const std::vector<std::byte> payload(64 * 1024 * 1024, std::byte{'x'});
+        REQUIRE_FALSE(inbound_socket.send(std::span<const std::byte>{payload}));
+        REQUIRE_FALSE(inbound_socket.disconnect(true));
+
+        const auto start = std::chrono::steady_clock::now();
+        io_context.restart();
+        while (handler.disconnected_calls.empty() && std::chrono::steady_clock::now() - start < std::chrono::seconds{3})
+        {
+            io_context.run_for(std::chrono::milliseconds{10});
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        REQUIRE(handler.disconnected_calls.size() == 1);
+        CHECK(handler.disconnected_calls.front() == std::make_error_code(std::errc::timed_out));
+        CHECK(elapsed >= std::chrono::milliseconds{150});
+        CHECK(handler.data_sent_calls.empty());
+        CHECK_FALSE(inbound_socket.is_connected());
+    }
+
+    client_socket.close();
+    acceptor.close();
+}
+
 LUX_TEST_CASE("tcp_inbound_socket", "discards pending data when disconnecting immediately", "[io][net][tcp]")
 {
     boost::asio::io_context io_context;

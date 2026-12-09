@@ -47,6 +47,12 @@ struct tcp_socket_config
     lux::net::base::socket_buffer_config buffer{};
 
     /**
+     * How long disconnect(true) may take to send the queued data. When it expires, the rest is dropped, the
+     * connection is closed and on_disconnected is reported with std::errc::timed_out.
+     */
+    std::chrono::milliseconds graceful_disconnect_timeout{5000};
+
+    /**
      * SSL only: how long to wait for the peer's close_notify after sending ours. When it expires, the connection is
      * closed without it. on_disconnected is reported once the shutdown completes or times out.
      */
@@ -149,6 +155,12 @@ struct tcp_inbound_socket_config
      * This structure holds various buffer-related settings for the TCP socket.
      */
     socket_buffer_config buffer{};
+
+    /**
+     * How long disconnect(true) may take to send the queued data. When it expires, the rest is dropped, the
+     * connection is closed and on_disconnected is reported with std::errc::timed_out.
+     */
+    std::chrono::milliseconds graceful_disconnect_timeout{5000};
 
     /**
      * SSL only: how long to wait for the peer's close_notify after sending ours. When it expires, the connection is

@@ -256,6 +256,7 @@ private:
                     const lux::net::base::tcp_socket_config& config,
                     lux::time::base::timer_factory& timer_factory)
         : resolver_{exe},
+          disconnect_timer_{exe},
           parent_{&parent},
           handler_{&handler},
           config_{config},
@@ -313,6 +314,7 @@ private:
     {
         // A resolve still in flight would otherwise open the socket again after the disconnect
         resolver_.cancel();
+        disconnect_timer_.cancel();
         pending_data_to_send_.clear();
         return derived().close();
     }
@@ -338,6 +340,7 @@ private:
             }
 
             state_ = state::disconnecting;
+            start_disconnect_timer();
             return shutdown_receive(); // Shutdown receive to stop reading data
         case state::disconnecting:
         case state::connecting:
@@ -345,6 +348,18 @@ private:
         }
 
         LUX_UNREACHABLE();
+    }
+
+    // A peer that stops reading would otherwise keep the queued data, and the disconnect, pending forever
+    void start_disconnect_timer()
+    {
+        disconnect_timer_.expires_after(config_.graceful_disconnect_timeout);
+        disconnect_timer_.async_wait([self = this->shared_from_this()](const boost::system::error_code& ec) {
+            if (ec != boost::asio::error::operation_aborted && self->is_disconnecting())
+            {
+                self->disconnect_immediately(std::make_error_code(std::errc::timed_out));
+            }
+        });
     }
 
     std::error_code disconnect_immediately(const std::error_code& ec = {}, bool will_reconnect = false)
@@ -638,6 +653,7 @@ private:
 
 private:
     boost::asio::ip::tcp::resolver resolver_;
+    boost::asio::steady_timer disconnect_timer_;
     lux::net::base::tcp_socket* parent_{nullptr};
     lux::net::base::tcp_socket_handler* handler_{nullptr};
     const lux::net::base::tcp_socket_config config_;

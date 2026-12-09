@@ -162,11 +162,14 @@ protected:
 
 private:
     base_tcp_inbound_socket(lux::net::base::tcp_inbound_socket& parent,
+                            boost::asio::any_io_executor exe,
                             const lux::net::base::tcp_inbound_socket_config& config)
         : parent_{&parent},
           memory_arena_{lux::make_growable_memory_arena(config.buffer.initial_send_chunk_count,
                                                         config.buffer.initial_send_chunk_size)},
-          read_buffer_{config.buffer.read_buffer_size}
+          read_buffer_{config.buffer.read_buffer_size},
+          disconnect_timer_{exe},
+          graceful_disconnect_timeout_{config.graceful_disconnect_timeout}
     {
     }
 
@@ -206,6 +209,7 @@ private:
 private:
     std::error_code close_socket()
     {
+        disconnect_timer_.cancel();
         pending_data_to_send_.clear();
         return derived().close();
     }
@@ -232,10 +236,23 @@ private:
             }
 
             state_ = state::disconnecting;
+            start_disconnect_timer();
             return shutdown_receive();
         }
 
         LUX_UNREACHABLE();
+    }
+
+    // A peer that stops reading would otherwise keep the queued data, and the disconnect, pending forever
+    void start_disconnect_timer()
+    {
+        disconnect_timer_.expires_after(graceful_disconnect_timeout_);
+        disconnect_timer_.async_wait([self = this->shared_from_this()](const boost::system::error_code& ec) {
+            if (ec != boost::asio::error::operation_aborted && self->is_disconnecting())
+            {
+                self->disconnect_immediately(std::make_error_code(std::errc::timed_out));
+            }
+        });
     }
 
     std::error_code disconnect_immediately(const std::error_code& ec = {})
@@ -389,6 +406,8 @@ private:
 
 private:
     std::optional<std::error_code> pending_disconnect_ec_{};
+    boost::asio::steady_timer disconnect_timer_;
+    const std::chrono::milliseconds graceful_disconnect_timeout_;
 };
 
 class tcp_inbound_socket::impl : public base_tcp_inbound_socket<tcp_inbound_socket::impl>
@@ -397,7 +416,8 @@ public:
     impl(boost::asio::ip::tcp::socket&& socket,
          lux::net::tcp_inbound_socket& parent,
          const lux::net::base::tcp_inbound_socket_config& config)
-        : base_tcp_inbound_socket<tcp_inbound_socket::impl>{parent, config}, socket_{lux::move(socket)}
+        : base_tcp_inbound_socket<tcp_inbound_socket::impl>{parent, socket.get_executor(), config},
+          socket_{lux::move(socket)}
     {
         state_ = state::connected;
     }
@@ -494,7 +514,7 @@ public:
     impl(boost::asio::ssl::stream<boost::asio::ip::tcp::socket>&& stream,
          lux::net::base::tcp_inbound_socket& parent,
          const lux::net::base::tcp_inbound_socket_config& config)
-        : base_tcp_inbound_socket<ssl_tcp_inbound_socket::impl>(parent, config),
+        : base_tcp_inbound_socket<ssl_tcp_inbound_socket::impl>(parent, stream.get_executor(), config),
           stream_{lux::move(stream)},
           shutdown_timer_{stream_.get_executor()},
           shutdown_timeout_{config.ssl_shutdown_timeout}
