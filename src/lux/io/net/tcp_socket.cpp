@@ -20,6 +20,7 @@
 
 #include <boost/beast/core/stream_traits.hpp>
 
+#include <concepts>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -100,7 +101,7 @@ public:
         }
 
         const auto boost_ep = lux::net::to_boost_endpoint<boost::asio::ip::tcp>(endpoint);
-        socket().async_connect(boost_ep, [self = this->shared_from_this()](const auto& ec) { self->on_connected(ec); });
+        socket().async_connect(boost_ep, bind_to_stream([](auto& self, const auto& ec) { self.on_connected(ec); }));
         return {};
     }
 
@@ -226,6 +227,26 @@ protected:
     {
         // Safe to use static_pointer_cast because of CRTP pattern
         return std::static_pointer_cast<Derived>(this->shared_from_this());
+    }
+
+    // Wraps a completion handler, called as handler(derived, args...), for an operation on the current stream. The
+    // wrapper keeps that stream alive until the operation completes, and drops the completion if a connect has replaced
+    // the stream in the meantime: an operation aborted by a disconnect doesn't always complete with operation_aborted
+    // (e.g. on Windows), so its error must not end the new connection.
+    template <typename Handler>
+    auto bind_to_stream(Handler handler)
+    {
+        // Constrained, so asio's async_connect doesn't mistake the wrapper for a connect condition
+        return [self = shared_from_base(),
+                stream = derived().stream_handle(),
+                handler = lux::move(handler)]<typename... Args>(const Args&... args)
+            requires std::invocable<const Handler&, Derived&, const Args&...>
+        {
+            if (stream == self->stream_handle())
+            {
+                handler(*self, args...);
+            }
+        };
     }
 
 private:
@@ -443,9 +464,8 @@ private:
             return; // Cannot read if not connected
         }
 
-        stream().async_read_some(
-            boost::asio::mutable_buffer(read_buffer_.data(), read_buffer_.size()),
-            [self = this->shared_from_this()](const auto& ec, auto size) { self->on_read(ec, size); });
+        stream().async_read_some(boost::asio::mutable_buffer(read_buffer_.data(), read_buffer_.size()),
+                                 bind_to_stream([](auto& self, const auto& ec, auto size) { self.on_read(ec, size); }));
     }
 
     void send_next_data()
@@ -458,10 +478,9 @@ private:
         LUX_ASSERT(!pending_data_to_send_.empty(), "No data to send");
 
         auto& data = pending_data_to_send_.front();
-        boost::asio::async_write(
-            stream(),
-            boost::asio::buffer(*data),
-            [self = this->shared_from_this()](const auto& ec, auto size) { self->on_sent(ec, size); });
+        boost::asio::async_write(stream(),
+                                 boost::asio::buffer(*data),
+                                 bind_to_stream([](auto& self, const auto& ec, auto size) { self.on_sent(ec, size); }));
     }
 
     void on_resolved(const boost::system::error_code& ec, const boost::asio::ip::tcp::resolver::results_type& results)
@@ -483,13 +502,14 @@ private:
             return;
         }
 
-        boost::asio::async_connect(socket(),
-                                   results,
-                                   [self = this->shared_from_this()](const boost::system::error_code& ec,
-                                                                     const boost::asio::ip::tcp::endpoint& ep) {
-                                       (void)ep; // Ignore the endpoint, we only care about the error code
-                                       self->on_connected(ec);
-                                   });
+        boost::asio::async_connect(
+            socket(),
+            results,
+            bind_to_stream(
+                [](auto& self, const boost::system::error_code& ec, const boost::asio::ip::tcp::endpoint& ep) {
+                    (void)ep; // Ignore the endpoint, we only care about the error code
+                    self.on_connected(ec);
+                }));
     }
 
     void on_connected(const boost::system::error_code& ec)
@@ -670,6 +690,13 @@ public:
         return socket_;
     }
 
+    // The socket is a member reused by every connection: the impl captured by each operation keeps it alive, and
+    // there is no replaced stream whose completions would have to be told apart
+    std::shared_ptr<const void> stream_handle() const
+    {
+        return nullptr;
+    }
+
 public:
     std::error_code initialize_socket()
     {
@@ -789,20 +816,27 @@ public:
           ssl_context_{ssl_context},
           shutdown_timer_{exe}
     {
-        stream_.emplace(exe_, ssl_context_);
+        stream_ = std::make_shared<stream_type>(exe_, ssl_context_);
     }
 
 public:
     auto& stream()
     {
-        LUX_ASSERT(stream_.has_value(), "SSL stream is not initialized");
+        LUX_ASSERT(stream_, "SSL stream is not initialized");
         return *stream_;
     }
 
     const auto& stream() const
     {
-        LUX_ASSERT(stream_.has_value(), "SSL stream is not initialized");
+        LUX_ASSERT(stream_, "SSL stream is not initialized");
         return *stream_;
+    }
+
+    // Each connection gets a new stream. An aborted operation still refers to its stream when it completes, possibly
+    // after connect() has replaced it, so bind_to_stream() keeps the stream alive and drops such completions.
+    std::shared_ptr<const void> stream_handle() const
+    {
+        return stream_;
     }
 
 public:
@@ -812,7 +846,7 @@ public:
         // attempt so that ssl_context_ is only ever accessed synchronously from connect(), never
         // inside an async callback that may outlive the context owner.
         // https://github.com/boostorg/beast/issues/821
-        stream_.emplace(exe_, ssl_context_);
+        stream_ = std::make_shared<stream_type>(exe_, ssl_context_);
 
         boost::system::error_code ec;
         socket().open(boost::asio::ip::tcp::v4(), ec);
@@ -875,7 +909,7 @@ public:
         });
 
         // Perform the SSL shutdown
-        stream_->async_shutdown([self = shared_from_base()](const auto& ec) { self->on_shutdowned(ec); });
+        stream_->async_shutdown(bind_to_stream([](auto& self, const auto& ec) { self.on_shutdowned(ec); }));
         return {};
     }
 
@@ -889,7 +923,7 @@ private:
     void handshake()
     {
         stream_->async_handshake(boost::asio::ssl::stream_base::client,
-                                 [self = shared_from_base()](const auto& ec) { self->on_handshake_completed(ec); });
+                                 bind_to_stream([](auto& self, const auto& ec) { self.on_handshake_completed(ec); }));
     }
 
 private:
@@ -947,7 +981,7 @@ private:
 
 private:
     using stream_type = boost::asio::ssl::stream<boost::asio::ip::tcp::socket>;
-    std::optional<stream_type> stream_;
+    std::shared_ptr<stream_type> stream_;
     boost::asio::steady_timer shutdown_timer_;
 };
 

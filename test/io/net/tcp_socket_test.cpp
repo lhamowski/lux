@@ -1344,3 +1344,105 @@ LUX_TEST_CASE("ssl_tcp_socket",
         CHECK(handler.will_reconnect_flags == std::vector<bool>{true, true, false});
     }
 }
+
+namespace {
+
+// Accepts TCP connections and keeps them open without ever answering, so every TLS handshake stays in progress
+class silent_tcp_server
+{
+public:
+    explicit silent_tcp_server(boost::asio::io_context& io_context)
+        : acceptor_{io_context, boost::asio::ip::tcp::endpoint{boost::asio::ip::make_address("127.0.0.1"), 0}}
+    {
+        accept();
+    }
+
+    ~silent_tcp_server()
+    {
+        boost::system::error_code ignored_ec{};
+        for (auto& socket : sockets_)
+        {
+            socket.close(ignored_ec);
+        }
+        acceptor_.close(ignored_ec);
+    }
+
+public:
+    std::uint16_t port() const
+    {
+        return acceptor_.local_endpoint().port();
+    }
+
+    std::size_t accepted_count() const
+    {
+        return sockets_.size();
+    }
+
+private:
+    void accept()
+    {
+        acceptor_.async_accept([this](const boost::system::error_code& ec, boost::asio::ip::tcp::socket socket) {
+            if (ec)
+            {
+                return;
+            }
+
+            sockets_.emplace_back(lux::move(socket));
+            accept();
+        });
+    }
+
+private:
+    boost::asio::ip::tcp::acceptor acceptor_;
+    std::vector<boost::asio::ip::tcp::socket> sockets_{};
+};
+
+} // namespace
+
+LUX_TEST_CASE("ssl_tcp_socket",
+              "connects again from on_disconnected after a disconnect during handshake",
+              "[io][net][tcp][ssl]")
+{
+    SECTION("The aborted handshake neither touches the new stream nor ends the new connection attempt")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_socket_handler handler{};
+        const auto config = create_default_config();
+        lux::time::timer_factory timer_factory{io_context.get_executor()};
+        auto client_ssl_ctx = lux::test::net::create_ssl_client_context();
+
+        silent_tcp_server server{io_context};
+        lux::net::ssl_tcp_socket client_socket{io_context.get_executor(),
+                                               handler,
+                                               config,
+                                               timer_factory,
+                                               client_ssl_ctx};
+        const lux::net::base::endpoint endpoint{lux::net::base::localhost, server.port()};
+
+        REQUIRE_FALSE(client_socket.connect(endpoint));
+        run_until(io_context, [&] { return server.accepted_count() == 1; }, std::chrono::seconds{2});
+        REQUIRE(server.accepted_count() == 1);
+        io_context.run_for(std::chrono::milliseconds{50}); // Lets the TCP connect complete and the handshake start
+
+        std::optional<std::error_code> reconnect_result{};
+        handler.on_disconnected_callback = [&](const std::error_code&, bool) {
+            if (!reconnect_result)
+            {
+                reconnect_result = client_socket.connect(endpoint);
+            }
+        };
+
+        REQUIRE_FALSE(client_socket.disconnect(false));
+        REQUIRE(reconnect_result.has_value());
+        CHECK_FALSE(*reconnect_result);
+
+        run_until(io_context, [&] { return server.accepted_count() == 2; }, std::chrono::seconds{2});
+        io_context.run_for(std::chrono::milliseconds{100});
+
+        CHECK(server.accepted_count() == 2);
+        CHECK(handler.disconnected_calls.size() == 1);
+        CHECK(handler.connected_calls == 0);
+
+        client_socket.disconnect(false);
+    }
+}
