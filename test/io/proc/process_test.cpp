@@ -273,3 +273,30 @@ LUX_TEST_CASE("process", "stops child and handler callbacks when process is dest
         CHECK(handler.errors.empty());
     }
 }
+
+LUX_TEST_CASE("process", "starts again on the same object after the previous run exits", "[io][proc]")
+{
+    boost::asio::io_context io_ctx{};
+    test_process_handler handler{};
+
+    lux::proc::process proc{io_ctx.get_executor(), handler, test_helper_path};
+
+    SECTION("Second start after a normal exit captures the new output")
+    {
+        REQUIRE(proc.start({"stdout"}));
+        run_io_context_until(io_ctx, [&] { return handler.exit_called; }, std::chrono::seconds{5});
+        REQUIRE(handler.exit_called);
+        REQUIRE(handler.stdout_data == "test stdout message");
+
+        handler = test_process_handler{};
+
+        const auto restarted = proc.start({"stdout"});
+        REQUIRE(restarted);
+        run_io_context_until(io_ctx, [&] { return handler.exit_called; }, std::chrono::seconds{5});
+
+        REQUIRE(handler.exit_called);
+        CHECK(handler.exit_code == 0);
+        CHECK(handler.stdout_data == "test stdout message");
+        CHECK(handler.errors.empty());
+    }
+}

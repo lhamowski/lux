@@ -244,7 +244,6 @@ private:
 
             self->stdout_drained_ = true;
             self->stderr_drained_ = true;
-            self->close_pipes();
             self->report_exit_when_drained();
         });
 
@@ -260,6 +259,9 @@ private:
 
         exit_reported_ = true;
         drain_timer_.cancel();
+
+        // Closed before the handler runs, so the next start(), even one made from on_process_exit, can open new pipes
+        close_pipes();
 
         if (handler_)
         {
