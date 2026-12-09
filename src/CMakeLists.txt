@@ -73,6 +73,7 @@ if(LUX_ENABLE_IO)
 		${lux_include_files_dir}/io/net/base/tcp_socket.hpp
 		${lux_include_files_dir}/io/net/base/udp_socket.hpp
 
+		${lux_source_files_dir}/io/net/detail/ssl_shutdown.hpp
 		${lux_source_files_dir}/io/net/detail/utils.hpp
 
 		${lux_include_files_dir}/io/net/http_client.hpp ${lux_source_files_dir}/io/net/http_client.cpp

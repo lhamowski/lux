@@ -1,4 +1,5 @@
 #include <lux/io/net/tcp_socket.hpp>
+#include <lux/io/net/detail/ssl_shutdown.hpp>
 #include <lux/io/net/detail/utils.hpp>
 
 #include <lux/io/net/base/endpoint.hpp>
@@ -28,7 +29,6 @@
 #include <span>
 #include <string>
 #include <system_error>
-#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -830,7 +830,7 @@ public:
         : base_tcp_socket<ssl_tcp_socket::impl>(parent, exe, handler, config, timer_factory),
           exe_{exe},
           ssl_context_{ssl_context},
-          shutdown_timer_{exe}
+          shutdown_{exe, config.ssl_shutdown_timeout}
     {
         stream_ = std::make_shared<stream_type>(exe_, ssl_context_);
     }
@@ -911,21 +911,8 @@ public:
 
         state_ = state::shutting_down;
 
-        // Cancel the pending read first, otherwise it would compete with async_shutdown for the peer's close_notify
-        boost::system::error_code ignored_ec{};
-        stream_->lowest_layer().cancel(ignored_ec);
-
-        // A peer that never answers close_notify must not hold the shutdown (and on_disconnected) forever
-        shutdown_timer_.expires_after(config_.ssl_shutdown_timeout);
-        shutdown_timer_.async_wait([self = shared_from_base()](const boost::system::error_code& ec) {
-            if (ec != boost::asio::error::operation_aborted)
-            {
-                self->on_shutdown_timeout();
-            }
-        });
-
-        // Perform the SSL shutdown
-        stream_->async_shutdown(bind_to_stream([](auto& self, const auto& ec) { self.on_shutdowned(ec); }));
+        // The stream is replaced only by a connect, which waits until complete_shutdown() reports the disconnect
+        shutdown_.start(*stream_, shared_from_base(), [this] { complete_shutdown(); });
         return {};
     }
 
@@ -962,35 +949,6 @@ private:
         complete_connect();
     }
 
-    void on_shutdown_timeout()
-    {
-        if (!is_shutting_down())
-        {
-            return;
-        }
-
-        // Closing the transport completes the pending async_shutdown with an error
-        boost::system::error_code ignored_ec;
-        stream_->lowest_layer().close(ignored_ec);
-    }
-
-    void on_shutdowned(const boost::system::error_code& ec)
-    {
-        // Non-compliant servers don't participate in the SSL/TLS shutdown process and close the underlying transport
-        // layer, which completes the shutdown with `stream_truncated`; a timeout completes it with
-        // `operation_aborted`. Either way the connection is over, so the error is not reported.
-        std::ignore = ec;
-
-        shutdown_timer_.cancel();
-
-        // Close the transport before reporting: the handler may connect again from on_disconnected, which recreates
-        // the stream
-        boost::system::error_code ignored_ec;
-        stream_->lowest_layer().close(ignored_ec);
-
-        complete_shutdown();
-    }
-
 private:
     boost::asio::any_io_executor exe_;
     boost::asio::ssl::context& ssl_context_;
@@ -998,7 +956,7 @@ private:
 private:
     using stream_type = boost::asio::ssl::stream<boost::asio::ip::tcp::socket>;
     std::shared_ptr<stream_type> stream_;
-    boost::asio::steady_timer shutdown_timer_;
+    lux::net::ssl_shutdown shutdown_;
 };
 
 ssl_tcp_socket::ssl_tcp_socket(boost::asio::any_io_executor exe,

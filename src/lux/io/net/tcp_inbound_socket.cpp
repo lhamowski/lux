@@ -1,4 +1,5 @@
 #include <lux/io/net/tcp_inbound_socket.hpp>
+#include <lux/io/net/detail/ssl_shutdown.hpp>
 #include <lux/io/net/detail/utils.hpp>
 
 #include <lux/support/assert.hpp>
@@ -20,7 +21,6 @@
 #include <optional>
 #include <span>
 #include <system_error>
-#include <tuple>
 #include <vector>
 
 namespace lux::net {
@@ -516,8 +516,7 @@ public:
          const lux::net::base::tcp_inbound_socket_config& config)
         : base_tcp_inbound_socket<ssl_tcp_inbound_socket::impl>(parent, stream.get_executor(), config),
           stream_{lux::move(stream)},
-          shutdown_timer_{stream_.get_executor()},
-          shutdown_timeout_{config.ssl_shutdown_timeout}
+          shutdown_{stream_.get_executor(), config.ssl_shutdown_timeout}
     {
         state_ = state::connected;
     }
@@ -536,56 +535,15 @@ public:
 public:
     std::error_code close()
     {
+        // Accepted only after a completed handshake, so there is always a TLS session to shut down
         state_ = state::shutting_down;
-
-        // Cancel the pending read first, otherwise it would compete with async_shutdown for the peer's close_notify
-        boost::system::error_code ignored_ec{};
-        stream_.next_layer().cancel(ignored_ec);
-
-        // A peer that never answers close_notify must not hold the shutdown (and on_disconnected) forever
-        shutdown_timer_.expires_after(shutdown_timeout_);
-        shutdown_timer_.async_wait([self = shared_from_base()](const boost::system::error_code& ec) {
-            if (ec != boost::asio::error::operation_aborted)
-            {
-                self->on_shutdown_timeout();
-            }
-        });
-
-        stream_.async_shutdown([self = shared_from_base()](const auto& ec) { self->on_shutdowned(ec); });
+        shutdown_.start(stream_, shared_from_base(), [this] { complete_shutdown(); });
         return {};
     }
 
 private:
-    void on_shutdown_timeout()
-    {
-        if (!is_shutting_down())
-        {
-            return;
-        }
-
-        // Closing the transport completes the pending async_shutdown with an error
-        boost::system::error_code ignored_ec;
-        stream_.next_layer().close(ignored_ec);
-    }
-
-    void on_shutdowned(const boost::system::error_code& ec)
-    {
-        // A peer closing the transport without close_notify completes the shutdown with `stream_truncated`, and a
-        // timeout with `operation_aborted`. Either way the connection is over, so the error is not reported.
-        std::ignore = ec;
-
-        shutdown_timer_.cancel();
-
-        boost::system::error_code ignored_ec;
-        stream_.next_layer().close(ignored_ec);
-
-        complete_shutdown();
-    }
-
-private:
     boost::asio::ssl::stream<boost::asio::ip::tcp::socket> stream_;
-    boost::asio::steady_timer shutdown_timer_;
-    const std::chrono::milliseconds shutdown_timeout_;
+    lux::net::ssl_shutdown shutdown_;
 };
 
 ssl_tcp_inbound_socket::ssl_tcp_inbound_socket(boost::asio::ssl::stream<boost::asio::ip::tcp::socket>&& stream,
