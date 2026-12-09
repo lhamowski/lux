@@ -5,6 +5,8 @@
 
 namespace lux::net {
 
+// Clients created here keep using socket_factory for every new connection, so socket_factory must outlive them as
+// well as this factory.
 class http_factory : public lux::net::base::http_factory
 {
 public:

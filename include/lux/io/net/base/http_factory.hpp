@@ -31,6 +31,8 @@ public:
 
     /**
      * Creates an HTTP client with the specified destination and configuration.
+     * The client creates a socket for every new connection, so the socket factory behind this factory must outlive
+     * the client.
      * @param destination The destination endpoint for the HTTP client.
      * @param config The configuration for the HTTP client.
      * @return A unique pointer to the created HTTP client.
@@ -40,6 +42,8 @@ public:
 
     /**
      * Creates an HTTPS client with the specified destination, configuration, and SSL context.
+     * The client creates a socket for every new connection, so the socket factory behind this factory and ssl_context
+     * must outlive the client.
      * @param destination The destination endpoint for the HTTPS client.
      * @param config The configuration for the HTTPS client.
      * @param ssl_context The SSL context to be used by the HTTPS client.
