@@ -31,7 +31,7 @@ cflex_add_library(lux SOURCES
 	${lux_include_files_dir}/utils/buffer_writer.hpp
 	${lux_include_files_dir}/utils/memory_arena.hpp
 	${lux_include_files_dir}/utils/platform.hpp ${lux_source_files_dir}/utils/platform.cpp
-	${lux_include_files_dir}/utils/random_bytes.hpp
+	${lux_include_files_dir}/utils/random_bytes.hpp ${lux_source_files_dir}/utils/random_bytes.cpp
 	${lux_include_files_dir}/utils/stopwatch.hpp
 
 	${lux_include_files_dir}/fwd.hpp
@@ -44,6 +44,9 @@ target_link_libraries(lux
 	PRIVATE
 		fmt::fmt
 )
+if(WIN32)
+	target_link_libraries(lux PRIVATE bcrypt)
+endif()
 
 target_compile_features(lux PUBLIC cxx_std_23)
 target_include_directories(lux 
