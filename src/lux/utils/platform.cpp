@@ -22,13 +22,22 @@ namespace lux {
 std::string get_hostname()
 {
 #ifdef _WIN32
-    char buffer[MAX_COMPUTERNAME_LENGTH + 1]{};
-    DWORD size{sizeof(buffer)};
-    if (GetComputerNameA(buffer, &size))
+    // The DNS host name matches what gethostname returns on POSIX; GetComputerNameA would return the NetBIOS
+    // name instead, which is upper-case and cut to 15 characters.
+    DWORD size{};
+    GetComputerNameExA(ComputerNameDnsHostname, nullptr, &size); // Sets size to the length including the null
+    if (size == 0)
     {
-        return std::string{buffer, size};
+        return {};
     }
-    return {};
+
+    std::string hostname(size, '\0');
+    if (!GetComputerNameExA(ComputerNameDnsHostname, hostname.data(), &size))
+    {
+        return {};
+    }
+    hostname.resize(size); // On success size excludes the terminating null
+    return hostname;
 #else
     char buffer[HOST_NAME_MAX + 1]{};
     if (gethostname(buffer, sizeof(buffer)) == 0)
