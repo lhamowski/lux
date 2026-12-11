@@ -6,8 +6,17 @@ class logger_factory;
 class logger_manager;
 class logger;
 
-class memory_arena;
 class error_message;
+
+class buffer_reader;
+class buffer_writer;
+
+template <typename T>
+class growable_memory_arena;
+
+template <typename Clock>
+class basic_stopwatch;
+
 } // namespace lux
 
 namespace lux::crypto {
