@@ -492,10 +492,15 @@ private:
 
         LUX_ASSERT(!pending_data_to_send_.empty(), "No data to send");
 
-        auto& data = pending_data_to_send_.front();
+        // The completion handler shares the buffer, so it stays alive until the operation completes, even if
+        // close_socket() clears the queue in the meantime
+        auto data{pending_data_to_send_.front()};
+        const auto buffer{boost::asio::buffer(*data)};
         boost::asio::async_write(stream(),
-                                 boost::asio::buffer(*data),
-                                 bind_to_stream([](auto& self, const auto& ec, auto size) { self.on_sent(ec, size); }));
+                                 buffer,
+                                 bind_to_stream([data = lux::move(data)](auto& self, const auto& ec, auto size) {
+                                     self.on_sent(ec, size);
+                                 }));
     }
 
     void on_resolved(const boost::system::error_code& ec, const boost::asio::ip::tcp::resolver::results_type& results)
@@ -666,9 +671,8 @@ private:
 
 private:
     using arena_ptr = lux::growable_memory_arena_ptr<>;
-    using arena_element = arena_ptr::element_type::element_type;
     arena_ptr memory_arena_;
-    std::deque<arena_element> pending_data_to_send_;
+    std::deque<std::shared_ptr<std::vector<std::byte>>> pending_data_to_send_;
     std::vector<std::byte> read_buffer_;
 
 private:
