@@ -6,6 +6,7 @@
 #include <catch2/catch_all.hpp>
 
 #include <array>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -78,7 +79,7 @@ LUX_TEST_CASE("buffer_reader", "constructs and tracks position in buffer", "[uti
     }
 }
 
-LUX_TEST_CASE("buffer_reader", "arrays", "[utils][buffer_reader]")
+LUX_TEST_CASE("buffer_reader", "reads C-style arrays and std::array element by element", "[utils][buffer_reader]")
 {
     SECTION("Reading std::array with >> operator")
     {
@@ -148,7 +149,7 @@ LUX_TEST_CASE("buffer_reader", "arrays", "[utils][buffer_reader]")
     }
 }
 
-LUX_TEST_CASE("buffer_reader", "skip functionality", "[utils][buffer_reader]")
+LUX_TEST_CASE("buffer_reader", "advances the read position on skip without reading data", "[utils][buffer_reader]")
 {
     SECTION("Skip advances position")
     {
@@ -205,7 +206,7 @@ LUX_TEST_CASE("buffer_reader", "skip functionality", "[utils][buffer_reader]")
     }
 }
 
-LUX_TEST_CASE("buffer_reader", "error handling", "[utils][buffer_reader]")
+LUX_TEST_CASE("buffer_reader", "throws when reading or skipping past the end of the buffer", "[utils][buffer_reader]")
 {
     SECTION("Buffer underflow throws exception")
     {
@@ -241,7 +242,7 @@ LUX_TEST_CASE("buffer_reader", "error handling", "[utils][buffer_reader]")
     }
 }
 
-LUX_TEST_CASE("buffer_reader", "remaining_data", "[utils][buffer_reader]")
+LUX_TEST_CASE("buffer_reader", "returns the unread bytes after the current read position", "[utils][buffer_reader]")
 {
     SECTION("remaining_data reflects current position")
     {
@@ -282,7 +283,7 @@ lux::buffer_writer& operator<<(lux::buffer_writer& writer, const test_point& p)
 
 } // namespace
 
-LUX_TEST_CASE("buffer_reader", "user-defined types", "[utils][buffer_reader]")
+LUX_TEST_CASE("buffer_reader", "reads user-defined types through a custom stream operator", "[utils][buffer_reader]")
 {
     SECTION("Reading user-defined types")
     {
@@ -302,7 +303,7 @@ LUX_TEST_CASE("buffer_reader", "user-defined types", "[utils][buffer_reader]")
     }
 }
 
-LUX_TEST_CASE("buffer_reader", "round-trip compatibility", "[utils][buffer_reader]")
+LUX_TEST_CASE("buffer_reader", "reads back the values buffer_writer wrote, in the same order", "[utils][buffer_reader]")
 {
     SECTION("Write and read back various types")
     {
@@ -336,5 +337,99 @@ LUX_TEST_CASE("buffer_reader", "round-trip compatibility", "[utils][buffer_reade
         CHECK(arr_val[2] == 300);
 
         CHECK(reader.remaining() == 0);
+    }
+}
+
+namespace {
+
+enum class scoped_flag : std::uint8_t
+{
+    off,
+    on,
+};
+
+enum unscoped_flag
+{
+    unscoped_off,
+    unscoped_on,
+};
+
+enum unscoped_fixed_flag : std::uint8_t
+{
+    unscoped_fixed_off,
+    unscoped_fixed_on,
+};
+
+template <typename T>
+concept streamable_from_reader = requires(lux::buffer_reader& reader, T& value) { reader >> value; };
+
+} // namespace
+
+LUX_TEST_CASE("buffer_reader",
+              "throws on a bool byte other than 0 or 1 instead of storing it",
+              "[utils][buffer_reader]")
+{
+    SECTION("Bytes 0 and 1 read as false and true")
+    {
+        const std::array<std::byte, 2> buffer{std::byte{0}, std::byte{1}};
+        lux::buffer_reader reader{buffer};
+
+        bool first{true};
+        bool second{false};
+        reader >> first >> second;
+
+        CHECK_FALSE(first);
+        CHECK(second);
+    }
+
+    SECTION("Byte 2 throws and leaves the read position unchanged")
+    {
+        const std::array<std::byte, 1> buffer{std::byte{2}};
+        lux::buffer_reader reader{buffer};
+
+        bool flag{false};
+        CHECK_THROWS_AS(reader >> flag, lux::formatted_exception);
+        CHECK_THROWS_AS(reader.read<bool>(), lux::formatted_exception);
+        CHECK(reader.position() == 0);
+    }
+
+    SECTION("Invalid byte inside a bool array throws")
+    {
+        const std::array<std::byte, 3> buffer{std::byte{1}, std::byte{0}, std::byte{0xFF}};
+
+        lux::buffer_reader std_array_reader{buffer};
+        std::array<bool, 3> flags{};
+        CHECK_THROWS_AS(std_array_reader >> flags, lux::formatted_exception);
+
+        lux::buffer_reader c_array_reader{buffer};
+        bool c_flags[3]{};
+        CHECK_THROWS_AS(c_array_reader.read(c_flags), lux::formatted_exception);
+    }
+}
+
+LUX_TEST_CASE("buffer_reader",
+              "reads only enums with a fixed underlying type, and no pointers",
+              "[utils][buffer_reader]")
+{
+    SECTION("Pointers and enums without a fixed underlying type are rejected at compile time")
+    {
+        STATIC_CHECK_FALSE(lux::binary_readable<int*>);
+        STATIC_CHECK_FALSE(lux::binary_readable<unscoped_flag>);
+        STATIC_CHECK_FALSE(streamable_from_reader<int*>);
+        STATIC_CHECK_FALSE(streamable_from_reader<unscoped_flag>);
+        STATIC_CHECK(lux::binary_readable<scoped_flag>);
+        STATIC_CHECK(lux::binary_readable<unscoped_fixed_flag>);
+        STATIC_CHECK(lux::binary_readable<bool>);
+    }
+
+    SECTION("Unscoped enum with a fixed underlying type reads any value of that type")
+    {
+        const std::array<std::byte, 1> buffer{std::byte{7}};
+        lux::buffer_reader reader{buffer};
+
+        unscoped_fixed_flag flag{unscoped_fixed_off};
+        reader >> flag;
+
+        CHECK(static_cast<std::uint8_t>(flag) == 7);
     }
 }

@@ -5,11 +5,13 @@
 #include <catch2/catch_all.hpp>
 
 #include <array>
+#include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-LUX_TEST_CASE("buffer_writer", "constructs and tracks written data", "[utils][buffer_writer]")
+LUX_TEST_CASE("buffer_writer", "tracks position, size and remaining space as data is written", "[utils][buffer_writer]")
 {
     SECTION("Construction and basic properties")
     {
@@ -75,7 +77,9 @@ LUX_TEST_CASE("buffer_writer", "constructs and tracks written data", "[utils][bu
     }
 }
 
-LUX_TEST_CASE("buffer_writer", "containers", "[utils][buffer_writer]")
+LUX_TEST_CASE("buffer_writer",
+              "writes the raw elements of arrays, vectors, spans and C arrays",
+              "[utils][buffer_writer]")
 {
     SECTION("Writing std::array")
     {
@@ -159,7 +163,7 @@ LUX_TEST_CASE("buffer_writer", "containers", "[utils][buffer_writer]")
     }
 }
 
-LUX_TEST_CASE("buffer_writer", "skip functionality", "[utils][buffer_writer]")
+LUX_TEST_CASE("buffer_writer", "advances the write position on skip without writing data", "[utils][buffer_writer]")
 {
     SECTION("Skip advances position")
     {
@@ -205,7 +209,7 @@ LUX_TEST_CASE("buffer_writer", "skip functionality", "[utils][buffer_writer]")
     }
 }
 
-LUX_TEST_CASE("buffer_writer error handling", "[utils][buffer_writer]")
+LUX_TEST_CASE("buffer_writer", "throws when writing or skipping past the end of the buffer", "[utils][buffer_writer]")
 {
     SECTION("Buffer overflow throws exception")
     {
@@ -244,6 +248,9 @@ struct test_point
     float x, y, z;
 };
 
+template <typename T>
+concept streamable_to_writer = requires(lux::buffer_writer& writer, const T& value) { writer << value; };
+
 lux::buffer_writer& operator<<(lux::buffer_writer& writer, const test_point& p)
 {
     return writer << p.x << 0.5f << p.y << 0.5f << p.z;
@@ -251,7 +258,7 @@ lux::buffer_writer& operator<<(lux::buffer_writer& writer, const test_point& p)
 
 } // namespace
 
-LUX_TEST_CASE("buffer_writer user-defined types", "[utils][buffer_writer]")
+LUX_TEST_CASE("buffer_writer", "writes user-defined types through a custom stream operator", "[utils][buffer_writer]")
 {
     SECTION("Writing user-defined types")
     {
@@ -270,5 +277,73 @@ LUX_TEST_CASE("buffer_writer user-defined types", "[utils][buffer_writer]")
         CHECK(data_ptr[2] == Catch::Approx(2.0f));
         CHECK(data_ptr[3] == Catch::Approx(0.5f));
         CHECK(data_ptr[4] == Catch::Approx(3.0f));
+    }
+}
+
+LUX_TEST_CASE("buffer_writer",
+              "writes the characters of a C string, not the pointer's address",
+              "[utils][buffer_writer]")
+{
+    SECTION("Non-const char pointer writes the string's characters")
+    {
+        std::array<std::byte, 100> buffer{};
+        lux::buffer_writer writer{buffer};
+
+        std::string name{"abc"};
+        writer << name.data();
+        writer.write(name.data());
+
+        REQUIRE(writer.position() == 6);
+        const std::string_view written{reinterpret_cast<const char*>(writer.written_data().data()), 6};
+        CHECK(written == "abcabc");
+    }
+
+    SECTION("Null C string throws instead of reading through the pointer")
+    {
+        std::array<std::byte, 10> buffer{};
+        lux::buffer_writer writer{buffer};
+
+        const char* const null_str{nullptr};
+        CHECK_THROWS_AS(writer.write(null_str), lux::formatted_exception);
+        CHECK_THROWS_AS(writer << null_str, lux::formatted_exception);
+        CHECK(writer.position() == 0);
+    }
+
+    SECTION("Pointers are rejected at compile time")
+    {
+        STATIC_CHECK_FALSE(lux::binary_writable<int*>);
+        STATIC_CHECK_FALSE(lux::binary_writable<const void*>);
+        STATIC_CHECK_FALSE(lux::binary_writable<std::nullptr_t>);
+        STATIC_CHECK_FALSE(streamable_to_writer<int*>);
+        STATIC_CHECK(lux::binary_writable<std::uint32_t>);
+    }
+}
+
+LUX_TEST_CASE("buffer_writer", "writes the elements of a span passed to the stream operator", "[utils][buffer_writer]")
+{
+    SECTION("Mutable span writes its elements, not the span object")
+    {
+        std::array<std::byte, 100> buffer{};
+        lux::buffer_writer writer{buffer};
+
+        std::array<std::uint8_t, 3> source{1, 2, 3};
+        writer << std::span<std::uint8_t>{source};
+
+        REQUIRE(writer.position() == 3);
+        CHECK(writer.written_data()[0] == std::byte{1});
+        CHECK(writer.written_data()[1] == std::byte{2});
+        CHECK(writer.written_data()[2] == std::byte{3});
+    }
+
+    SECTION("Fixed-extent const span writes its elements")
+    {
+        std::array<std::byte, 100> buffer{};
+        lux::buffer_writer writer{buffer};
+
+        const std::array<std::uint8_t, 3> source{4, 5, 6};
+        writer << std::span<const std::uint8_t, 3>{source};
+
+        REQUIRE(writer.position() == 3);
+        CHECK(writer.written_data()[2] == std::byte{6});
     }
 }

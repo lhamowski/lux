@@ -109,12 +109,12 @@ public:
 
     /**
      * @brief Writes a std::span to the buffer.
-     * @tparam T Element type (must be trivially copyable).
+     * @tparam T Element type (must be trivially copyable and not a pointer).
      * @tparam N Size of the span.
      * @param span The std::span to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T, std::size_t N>
+    template <lux::binary_writable T, std::size_t N>
     buffer_writer& write(std::span<const T, N> span)
     {
         if (span.empty())
@@ -127,11 +127,11 @@ public:
     /**
      * @brief Writes a mutable std::span to the buffer.
      * @tparam N Size of the span.
-     * @tparam T Element type (must be trivially copyable).
+     * @tparam T Element type (must be trivially copyable and not a pointer).
      * @param span The std::span to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T, std::size_t N>
+    template <lux::binary_writable T, std::size_t N>
     buffer_writer& write(std::span<T, N> span)
     {
         return write(std::span<const T>{span});
@@ -139,11 +139,11 @@ public:
 
     /**
      * @brief Writes a trivially copyable type to the buffer.
-     * @tparam T The type to write (must be trivially copyable).
+     * @tparam T The type to write (must be trivially copyable and not a pointer).
      * @param value The value to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T>
+    template <lux::binary_writable T>
     buffer_writer& write(const T& value)
     {
         return write(std::as_bytes(std::span{&value, 1}));
@@ -151,12 +151,12 @@ public:
 
     /**
      * @brief Writes a C-style array to the buffer.
-     * @tparam T Element type (must be trivially copyable).
+     * @tparam T Element type (must be trivially copyable and not a pointer).
      * @tparam N Array size.
      * @param arr The C-style array to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T, std::size_t N>
+    template <lux::binary_writable T, std::size_t N>
     buffer_writer& write(const T (&arr)[N])
     {
         return write(std::as_bytes(std::span{arr}));
@@ -164,12 +164,12 @@ public:
 
     /**
      * @brief Writes a std::array to the buffer.
-     * @tparam T Element type (must be trivially copyable).
+     * @tparam T Element type (must be trivially copyable and not a pointer).
      * @tparam N Array size.
      * @param arr The std::array to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T, std::size_t N>
+    template <lux::binary_writable T, std::size_t N>
     buffer_writer& write(const std::array<T, N>& arr)
     {
         return write(std::as_bytes(std::span{arr}));
@@ -177,11 +177,11 @@ public:
 
     /**
      * @brief Writes a std::vector to the buffer.
-     * @tparam T Element type (must be trivially copyable).
+     * @tparam T Element type (must be trivially copyable and not a pointer).
      * @param vec The std::vector to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T>
+    template <lux::binary_writable T>
     buffer_writer& write(const std::vector<T>& vec)
     {
         if (vec.empty())
@@ -223,19 +223,24 @@ public:
      * @brief Writes a C-style string to the buffer.
      * @param str The C-style string to write.
      * @return Reference to this buffer_writer for chaining.
+     * @throws lux::formatted_exception if str is null or there's insufficient buffer space.
      */
     buffer_writer& write(const char* str)
     {
+        if (str == nullptr)
+        {
+            throw lux::formatted_exception("Cannot write a null C-style string");
+        }
         return write(std::string_view{str});
     }
 
     /**
      * @brief Stream operator for writing trivially copyable types.
-     * @tparam T The type to write (must be trivially copyable).
+     * @tparam T The type to write (must be trivially copyable and not a pointer).
      * @param value The value to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T>
+    template <lux::binary_writable T>
     buffer_writer& operator<<(const T& value)
     {
         return write(value);
@@ -273,12 +278,12 @@ public:
 
     /**
      * @brief Stream operator for writing std::array of trivially copyable types.
-     * @tparam T Element type (must be trivially copyable).
+     * @tparam T Element type (must be trivially copyable and not a pointer).
      * @tparam N Array size.
      * @param arr The array to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T, std::size_t N>
+    template <lux::binary_writable T, std::size_t N>
     buffer_writer& operator<<(const std::array<T, N>& arr)
     {
         return write(arr);
@@ -286,11 +291,11 @@ public:
 
     /**
      * @brief Stream operator for writing std::vector of trivially copyable types.
-     * @tparam T Element type (must be trivially copyable).
+     * @tparam T Element type (must be trivially copyable and not a pointer).
      * @param vec The vector to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T>
+    template <lux::binary_writable T>
     buffer_writer& operator<<(const std::vector<T>& vec)
     {
         return write(vec);
@@ -298,38 +303,38 @@ public:
 
     /**
      * @brief Stream operator for writing std::span of trivially copyable types.
-     * @tparam T Element type (must be trivially copyable).
+     * @tparam T Element type (must be trivially copyable and not a pointer).
      * @tparam N Size of the span.
      * @param span The span to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T, std::size_t N>
-    buffer_writer& operator<<(std::span<const T> span)
+    template <lux::binary_writable T, std::size_t N>
+    buffer_writer& operator<<(std::span<const T, N> span)
     {
         return write(span);
     }
 
     /**
      * @brief Stream operator for writing mutable std::span of trivially copyable types.
-     * @tparam T Element type (must be trivially copyable).
+     * @tparam T Element type (must be trivially copyable and not a pointer).
      * @tparam N Size of the span.
      * @param span The span to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T, std::size_t N>
-    buffer_writer& operator<<(std::span<T> span)
+    template <lux::binary_writable T, std::size_t N>
+    buffer_writer& operator<<(std::span<T, N> span)
     {
         return write(span);
     }
 
     /**
      * @brief Stream operator for writing C-style arrays of trivially copyable types.
-     * @tparam T Element type (must be trivially copyable).
+     * @tparam T Element type (must be trivially copyable and not a pointer).
      * @tparam N Array size.
      * @param arr The C-style array to write.
      * @return Reference to this buffer_writer for chaining.
      */
-    template <lux::trivially_copyable T, std::size_t N>
+    template <lux::binary_writable T, std::size_t N>
     buffer_writer& operator<<(const T (&arr)[N])
     {
         return write(arr);
