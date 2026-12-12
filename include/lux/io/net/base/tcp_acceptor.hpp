@@ -97,7 +97,8 @@ public:
     virtual void on_accepted(lux::net::base::tcp_inbound_socket_ptr&& socket_ptr) = 0;
 
     /**
-     * Called when an error occurs during the accept operation.
+     * Called when an error occurs during the accept operation. The acceptor keeps accepting afterwards; after an error
+     * that isn't specific to one client, such as running out of file descriptors, it waits a moment first.
      * @param ec The error code indicating the reason for the error.
      */
     virtual void on_accept_error(const std::error_code& ec) = 0;

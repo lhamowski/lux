@@ -24,6 +24,11 @@
 #include <system_error>
 #include <type_traits>
 
+#ifndef _WIN32
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 class test_tcp_acceptor_handler : public lux::net::base::tcp_acceptor_handler
@@ -888,3 +893,87 @@ LUX_TEST_CASE("ssl_tcp_acceptor",
         CHECK(handler.accept_errors.empty());
     }
 }
+
+#ifndef _WIN32
+
+namespace {
+
+// Makes every attempt to open a file descriptor fail with EMFILE until it is destroyed
+class file_descriptor_exhaustion
+{
+public:
+    file_descriptor_exhaustion()
+    {
+        REQUIRE(::getrlimit(RLIMIT_NOFILE, &original_limit_) == 0);
+
+        // The kernel hands out the lowest free descriptor, so a limit equal to it leaves none to open
+        const int lowest_free{::dup(STDERR_FILENO)};
+        REQUIRE(lowest_free >= 0);
+        ::close(lowest_free);
+
+        rlimit exhausted_limit{original_limit_};
+        exhausted_limit.rlim_cur = static_cast<rlim_t>(lowest_free);
+        REQUIRE(::setrlimit(RLIMIT_NOFILE, &exhausted_limit) == 0);
+    }
+
+    ~file_descriptor_exhaustion()
+    {
+        ::setrlimit(RLIMIT_NOFILE, &original_limit_);
+    }
+
+    file_descriptor_exhaustion(const file_descriptor_exhaustion&) = delete;
+    file_descriptor_exhaustion& operator=(const file_descriptor_exhaustion&) = delete;
+
+private:
+    rlimit original_limit_{};
+};
+
+} // namespace
+
+LUX_TEST_CASE("tcp_acceptor", "waits before accepting again when file descriptors run out", "[io][net][tcp][acceptor]")
+{
+    boost::asio::io_context io_context{};
+    test_tcp_acceptor_handler handler{};
+    const auto config = create_default_acceptor_config();
+    lux::net::tcp_acceptor acceptor{io_context.get_executor(), handler, config};
+
+    REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+    const auto endpoint = acceptor.local_endpoint();
+    REQUIRE(endpoint.has_value());
+
+    const auto client = connect_plain_client(io_context, *endpoint);
+
+    SECTION("Error is reported a few times, and the client is accepted once descriptors are free")
+    {
+        {
+            const file_descriptor_exhaustion exhaustion{};
+            io_context.run_for(std::chrono::milliseconds{350});
+        }
+
+        REQUIRE_FALSE(handler.accept_errors.empty());
+        CHECK(handler.accept_errors.front() == std::errc::too_many_files_open);
+        CHECK(handler.accept_errors.size() <= 4); // One right away, then one per 100 ms
+        CHECK(handler.accepted_sockets.empty());
+
+        run_until(io_context, [&] { return !handler.accepted_sockets.empty(); }, std::chrono::seconds{2});
+        CHECK(handler.accepted_sockets.size() == 1);
+    }
+
+    SECTION("Close while waiting leaves no work behind")
+    {
+        {
+            const file_descriptor_exhaustion exhaustion{};
+            REQUIRE(io_context.run_one_for(std::chrono::seconds{2}) == 1);
+        }
+        REQUIRE(handler.accept_errors.size() == 1);
+
+        acceptor.close();
+        io_context.poll();
+
+        CHECK(io_context.stopped()); // The wait was cancelled rather than left to expire
+        CHECK(handler.accept_errors.size() == 1);
+        CHECK(handler.accepted_sockets.empty());
+    }
+}
+
+#endif

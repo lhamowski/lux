@@ -10,6 +10,7 @@
 #include <boost/asio/steady_timer.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -74,6 +75,7 @@ public:
     std::error_code close()
     {
         ++generation_; // Invalidates accepts and handshakes in progress, including those already queued as completed
+        retry_timer_.cancel();
         derived().on_closed();
 
         boost::system::error_code ec;
@@ -123,7 +125,7 @@ private:
     explicit base_tcp_acceptor(boost::asio::any_io_executor exe,
                                lux::net::base::tcp_acceptor_handler& handler,
                                const lux::net::base::tcp_acceptor_config& config)
-        : handler_{&handler}, config_{config}, acceptor_{exe}
+        : handler_{&handler}, config_{config}, acceptor_{exe}, retry_timer_{exe}
     {
     }
 
@@ -173,10 +175,34 @@ private:
 
         // Continue accepting new connections, even after an error, unless the handler closed the acceptor. Accepting on
         // a closed acceptor fails at once, so it would repeat forever.
-        if (generation == generation_)
+        if (generation != generation_)
+        {
+            return;
+        }
+
+        // connection_aborted concerns only a client that left before it was accepted, so it doesn't delay the others
+        if (ec && ec != boost::asio::error::connection_aborted)
+        {
+            accept_after_delay();
+        }
+        else
         {
             accept();
         }
+    }
+
+    // An error such as running out of file descriptors lasts for a while and fails every accept at once, so retrying
+    // without a delay would keep the thread busy and flood the handler with errors
+    void accept_after_delay()
+    {
+        retry_timer_.expires_after(accept_retry_delay);
+        retry_timer_.async_wait(
+            [self = this->shared_from_this(), generation = generation_](const boost::system::error_code&) {
+                if (generation == self->generation_) // Otherwise the acceptor was closed, which cancels the wait
+                {
+                    self->accept();
+                }
+            });
     }
 
 protected:
@@ -194,7 +220,10 @@ protected:
     lux::net::base::tcp_acceptor_config config_{};
 
 private:
+    static constexpr std::chrono::milliseconds accept_retry_delay{100};
+
     boost::asio::ip::tcp::acceptor acceptor_;
+    boost::asio::steady_timer retry_timer_;
     std::uint64_t generation_{0}; // Bumped on close to discard completions of operations from before the close
 };
 
