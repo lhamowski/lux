@@ -9,6 +9,7 @@
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/steady_timer.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <system_error>
@@ -68,6 +69,8 @@ public:
 
     std::error_code close()
     {
+        ++generation_; // Invalidates accepts and handshakes in progress, including those already queued as completed
+
         boost::system::error_code ec;
         acceptor_.cancel(ec); // first error is ignored
 
@@ -106,17 +109,9 @@ protected:
     }
 
 protected:
-    void accept()
+    std::uint64_t current_generation() const
     {
-        acceptor_.async_accept([self = this->shared_from_this()](const boost::system::error_code& ec,
-                                                                 boost::asio::ip::tcp::socket socket) {
-            self->on_accepted(ec, lux::move(socket));
-        });
-    }
-
-    bool is_listening() const
-    {
-        return acceptor_.is_open();
+        return generation_;
     }
 
 private:
@@ -136,8 +131,24 @@ private:
     }
 
 private:
-    void on_accepted(const boost::system::error_code& ec, boost::asio::ip::tcp::socket&& socket)
+    void accept()
     {
+        acceptor_.async_accept(
+            [self = this->shared_from_this(), generation = generation_](const boost::system::error_code& ec,
+                                                                        boost::asio::ip::tcp::socket socket) {
+                self->on_accepted(ec, lux::move(socket), generation);
+            });
+    }
+
+    void on_accepted(const boost::system::error_code& ec,
+                     boost::asio::ip::tcp::socket&& socket,
+                     const std::uint64_t generation)
+    {
+        if (generation != generation_)
+        {
+            return; // Completion of an accept started before the acceptor was closed; the connection is dropped
+        }
+
         if (ec)
         {
             if (ec == boost::asio::error::operation_aborted)
@@ -149,13 +160,18 @@ private:
             {
                 handler_->on_accept_error(ec);
             }
-
-            // Even on error, continue accepting new connections
-            accept();
-            return;
+        }
+        else
+        {
+            derived().on_socket_accepted(lux::move(socket));
         }
 
-        derived().on_socket_accepted(lux::move(socket));
+        // Continue accepting new connections, even after an error, unless the handler closed the acceptor. Accepting on
+        // a closed acceptor fails at once, so it would repeat forever.
+        if (generation == generation_)
+        {
+            accept();
+        }
     }
 
 protected:
@@ -174,6 +190,7 @@ protected:
 
 private:
     boost::asio::ip::tcp::acceptor acceptor_;
+    std::uint64_t generation_{0}; // Bumped on close to discard completions of operations from before the close
 };
 
 class tcp_acceptor::impl : public base_tcp_acceptor<tcp_acceptor::impl>
@@ -194,9 +211,6 @@ public:
             handler_->on_accepted(
                 std::make_unique<lux::net::tcp_inbound_socket>(lux::move(socket), make_socket_config()));
         }
-
-        // Continue accepting new connections
-        accept();
     }
 };
 
@@ -254,9 +268,6 @@ public:
         // on_accepted is reported only after the SSL handshake completes. Handshakes run concurrently, so a slow or
         // failing client never holds up the accept loop.
         start_handshake(lux::move(socket));
-
-        // Continue accepting new connections
-        accept();
     }
 
 private:
@@ -299,17 +310,19 @@ private:
                 locked_pending->stream.lowest_layer().close(ignored_ec);
             });
 
-        pending->stream.async_handshake(boost::asio::ssl::stream_base::server,
-                                        [self = shared_from_base(), pending](const boost::system::error_code& ec) {
-                                            self->on_handshake_completed(ec, *pending);
-                                        });
+        pending->stream.async_handshake(
+            boost::asio::ssl::stream_base::server,
+            [self = shared_from_base(), pending, generation = current_generation()](
+                const boost::system::error_code& ec) { self->on_handshake_completed(ec, *pending, generation); });
     }
 
-    void on_handshake_completed(const boost::system::error_code& ec, pending_handshake& pending)
+    void on_handshake_completed(const boost::system::error_code& ec,
+                                pending_handshake& pending,
+                                const std::uint64_t generation)
     {
         pending.timer.cancel();
 
-        if (!is_listening())
+        if (generation != current_generation())
         {
             // The acceptor was closed during the handshake; dropping the stream closes the connection
             return;

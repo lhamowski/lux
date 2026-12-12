@@ -637,3 +637,161 @@ LUX_TEST_CASE("tcp_acceptor", "destroys a moved-from acceptor without asserting"
         CHECK_NOTHROW(ssl_acceptor.reset());
     }
 }
+
+LUX_TEST_CASE("tcp_acceptor", "stops accepting without errors once the acceptor is closed", "[io][net][tcp][acceptor]")
+{
+    boost::asio::io_context io_context{};
+    test_tcp_acceptor_handler handler{};
+    const auto config = create_default_acceptor_config();
+
+    std::optional<lux::net::tcp_acceptor> acceptor{};
+    acceptor.emplace(io_context.get_executor(), handler, config);
+
+    REQUIRE_FALSE(acceptor->listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+    const auto endpoint = acceptor->local_endpoint();
+    REQUIRE(endpoint.has_value());
+
+    const auto first_client = connect_plain_client(io_context, *endpoint);
+
+    SECTION("Close from the on_accepted callback leaves no work behind")
+    {
+        handler.on_accepted_callback = [&] { acceptor->close(); };
+        io_context.run_for(std::chrono::milliseconds{500});
+
+        CHECK(io_context.stopped()); // Ran out of work instead of accepting on the closed acceptor forever
+        CHECK(handler.accepted_sockets.size() == 1);
+        CHECK(handler.accept_errors.empty());
+    }
+
+    SECTION("Close with a completed accept still queued leaves no work behind")
+    {
+        // The first accept completes with the second client already waiting, so the next accept completes at once
+        const auto second_client = connect_plain_client(io_context, *endpoint);
+        REQUIRE(io_context.run_one_for(std::chrono::seconds{2}) == 1);
+        REQUIRE(handler.accepted_sockets.size() == 1);
+
+        acceptor->close();
+        io_context.run_for(std::chrono::milliseconds{500});
+
+        CHECK(io_context.stopped());
+        CHECK(handler.accepted_sockets.size() == 1);
+        CHECK(handler.accept_errors.empty());
+    }
+
+    SECTION("Destruction with a completed accept still queued leaves no work behind")
+    {
+        const auto second_client = connect_plain_client(io_context, *endpoint);
+        REQUIRE(io_context.run_one_for(std::chrono::seconds{2}) == 1);
+        REQUIRE(handler.accepted_sockets.size() == 1);
+
+        acceptor.reset();
+        io_context.run_for(std::chrono::milliseconds{500});
+
+        CHECK(io_context.stopped());
+        CHECK(handler.accepted_sockets.size() == 1);
+        CHECK(handler.accept_errors.empty());
+    }
+}
+
+LUX_TEST_CASE("tcp_acceptor",
+              "drops connections accepted before a close when it listens again",
+              "[io][net][tcp][acceptor]")
+{
+    SECTION("Accept still queued from before the close is not reported, a new client is")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_acceptor_handler handler{};
+        const auto config = create_default_acceptor_config();
+        lux::net::tcp_acceptor acceptor{io_context.get_executor(), handler, config};
+
+        REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        const auto old_endpoint = acceptor.local_endpoint();
+        REQUIRE(old_endpoint.has_value());
+
+        const auto first_client = connect_plain_client(io_context, *old_endpoint);
+        const auto second_client = connect_plain_client(io_context, *old_endpoint);
+        REQUIRE(io_context.run_one_for(std::chrono::seconds{2}) == 1);
+        REQUIRE(handler.accepted_sockets.size() == 1);
+
+        acceptor.close();
+        REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        const auto new_endpoint = acceptor.local_endpoint();
+        REQUIRE(new_endpoint.has_value());
+
+        io_context.run_for(std::chrono::milliseconds{100});
+        CHECK(handler.accepted_sockets.size() == 1);
+        CHECK(handler.accept_errors.empty());
+
+        const auto new_client = connect_plain_client(io_context, *new_endpoint);
+        run_until(io_context, [&] { return handler.accepted_sockets.size() >= 2; }, std::chrono::seconds{2});
+        CHECK(handler.accepted_sockets.size() == 2);
+        CHECK(handler.accept_errors.empty());
+    }
+}
+
+LUX_TEST_CASE("ssl_tcp_acceptor",
+              "stops accepting without errors once the acceptor is closed",
+              "[io][net][tcp][acceptor][ssl]")
+{
+    SECTION("Close with a completed accept still queued leaves no work behind")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_acceptor_handler handler{};
+        const auto config = create_default_acceptor_config();
+        auto ssl_context = lux::test::net::create_ssl_server_context();
+        lux::net::ssl_tcp_acceptor acceptor{io_context.get_executor(), handler, config, ssl_context};
+
+        REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        const auto endpoint = acceptor.local_endpoint();
+        REQUIRE(endpoint.has_value());
+
+        auto first_client = connect_plain_client(io_context, *endpoint);
+        auto second_client = connect_plain_client(io_context, *endpoint);
+        REQUIRE(io_context.run_one_for(std::chrono::seconds{2}) == 1);
+
+        acceptor.close();
+        first_client.close(); // Ends the pending handshake, which would otherwise wait for its timeout
+        second_client.close();
+        io_context.run_for(std::chrono::milliseconds{500});
+
+        CHECK(io_context.stopped());
+        CHECK(handler.accepted_sockets.empty());
+        CHECK(handler.accept_errors.empty());
+    }
+}
+
+LUX_TEST_CASE("ssl_tcp_acceptor",
+              "drops handshakes started before a close when it listens again",
+              "[io][net][tcp][acceptor][ssl]")
+{
+    SECTION("Client that finishes its handshake after the acceptor listens again is not reported")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_acceptor_handler handler{};
+        const auto config = create_default_acceptor_config();
+        auto ssl_context = lux::test::net::create_ssl_server_context();
+        lux::net::ssl_tcp_acceptor acceptor{io_context.get_executor(), handler, config, ssl_context};
+
+        REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        const auto endpoint = acceptor.local_endpoint();
+        REQUIRE(endpoint.has_value());
+
+        auto client_ssl_context = lux::test::net::create_ssl_client_context();
+        boost::asio::ssl::stream<boost::asio::ip::tcp::socket> client{connect_plain_client(io_context, *endpoint),
+                                                                      client_ssl_context};
+        REQUIRE(io_context.run_one_for(std::chrono::seconds{2}) == 1); // Accepts and starts the server handshake
+
+        acceptor.close();
+        REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+
+        bool client_handshake_completed{false};
+        client.async_handshake(boost::asio::ssl::stream_base::client,
+                               [&](const boost::system::error_code& ec) { client_handshake_completed = !ec; });
+        run_until(io_context, [&] { return client_handshake_completed; }, std::chrono::seconds{2});
+        REQUIRE(client_handshake_completed);
+        io_context.run_for(std::chrono::milliseconds{100}); // Lets the server side complete its handshake too
+
+        CHECK(handler.accepted_sockets.empty());
+        CHECK(handler.accept_errors.empty());
+    }
+}
