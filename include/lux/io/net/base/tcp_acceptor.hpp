@@ -5,6 +5,7 @@
 #include <lux/io/net/base/tcp_socket.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <system_error>
 
@@ -46,6 +47,13 @@ struct tcp_acceptor_config
      * disconnected and on_accept_error is reported with std::errc::timed_out.
      */
     std::chrono::milliseconds ssl_handshake_timeout{10000};
+
+    /**
+     * SSL only: how many accepted clients may be in the SSL handshake at once, so that clients which never finish it
+     * can't use up the process's file descriptors. A new client above the limit disconnects the one that has been in
+     * the handshake the longest, and on_accept_error is reported with std::errc::connection_aborted. 0 counts as 1.
+     */
+    std::size_t max_pending_ssl_handshakes{256};
 };
 
 /**
@@ -66,7 +74,8 @@ public:
     virtual std::error_code listen(const lux::net::base::endpoint& endpoint) = 0;
 
     /**
-     * Closes the acceptor, cancelling any pending operations and stopping acceptance of new connections.
+     * Closes the acceptor, cancelling any pending operations and stopping acceptance of new connections. Clients still
+     * in the SSL handshake are disconnected without being reported.
      * @return An error code indicating success or failure.
      */
     virtual std::error_code close() = 0;

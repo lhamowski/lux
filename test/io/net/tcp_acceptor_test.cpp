@@ -764,7 +764,7 @@ LUX_TEST_CASE("ssl_tcp_acceptor",
               "drops handshakes started before a close when it listens again",
               "[io][net][tcp][acceptor][ssl]")
 {
-    SECTION("Client that finishes its handshake after the acceptor listens again is not reported")
+    SECTION("Client still in the handshake is disconnected and not reported to the new session")
     {
         boost::asio::io_context io_context{};
         test_tcp_acceptor_handler handler{};
@@ -784,13 +784,106 @@ LUX_TEST_CASE("ssl_tcp_acceptor",
         acceptor.close();
         REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
 
-        bool client_handshake_completed{false};
+        std::optional<boost::system::error_code> client_result{};
         client.async_handshake(boost::asio::ssl::stream_base::client,
-                               [&](const boost::system::error_code& ec) { client_handshake_completed = !ec; });
-        run_until(io_context, [&] { return client_handshake_completed; }, std::chrono::seconds{2});
-        REQUIRE(client_handshake_completed);
-        io_context.run_for(std::chrono::milliseconds{100}); // Lets the server side complete its handshake too
+                               [&](const boost::system::error_code& ec) { client_result = ec; });
+        run_until(io_context, [&] { return client_result.has_value(); }, std::chrono::seconds{2});
+        REQUIRE(client_result.has_value());
+        CHECK(*client_result); // The close disconnected the client
+        io_context.run_for(std::chrono::milliseconds{100});
 
+        CHECK(handler.accepted_sockets.empty());
+        CHECK(handler.accept_errors.empty());
+    }
+}
+
+LUX_TEST_CASE("ssl_tcp_acceptor",
+              "disconnects the oldest pending handshake above the configured limit",
+              "[io][net][tcp][acceptor][ssl]")
+{
+    boost::asio::io_context io_context{};
+    test_tcp_acceptor_handler handler{};
+    auto config = create_default_acceptor_config();
+    config.max_pending_ssl_handshakes = 2;
+    auto ssl_context = lux::test::net::create_ssl_server_context();
+    lux::net::ssl_tcp_acceptor acceptor{io_context.get_executor(), handler, config, ssl_context};
+
+    REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+    const auto endpoint = acceptor.local_endpoint();
+    REQUIRE(endpoint.has_value());
+
+    auto first_client = connect_plain_client(io_context, *endpoint);
+    auto second_client = connect_plain_client(io_context, *endpoint);
+
+    std::array<char, 16> first_buffer{};
+    std::array<char, 16> second_buffer{};
+    bool first_disconnected{false};
+    bool second_disconnected{false};
+    first_client.async_read_some(boost::asio::buffer(first_buffer),
+                                 [&](const boost::system::error_code&, std::size_t) { first_disconnected = true; });
+    second_client.async_read_some(boost::asio::buffer(second_buffer),
+                                  [&](const boost::system::error_code&, std::size_t) { second_disconnected = true; });
+
+    io_context.run_for(std::chrono::milliseconds{100});
+    REQUIRE_FALSE(first_disconnected); // Both silent clients fit in the limit
+    REQUIRE_FALSE(second_disconnected);
+    REQUIRE(handler.accept_errors.empty());
+
+    SECTION("Third silent client disconnects only the first one")
+    {
+        const auto third_client = connect_plain_client(io_context, *endpoint);
+        io_context.run_for(std::chrono::milliseconds{200});
+
+        CHECK(first_disconnected);
+        CHECK_FALSE(second_disconnected);
+        REQUIRE(handler.accept_errors.size() == 1);
+        CHECK(handler.accept_errors.front() == std::errc::connection_aborted);
+    }
+
+    SECTION("TLS client completes its handshake while silent clients fill the limit")
+    {
+        const test_tls_client tls_client{io_context, *endpoint};
+        run_until(
+            io_context,
+            [&] { return tls_client.handshake_completed() && !handler.accepted_sockets.empty(); },
+            std::chrono::seconds{2});
+
+        CHECK(tls_client.handshake_completed());
+        CHECK(handler.accepted_sockets.size() == 1);
+        CHECK(first_disconnected);
+        CHECK_FALSE(second_disconnected);
+
+        // The completed handshake no longer counts, so one more silent client fits in the limit
+        const auto third_client = connect_plain_client(io_context, *endpoint);
+        io_context.run_for(std::chrono::milliseconds{200});
+        CHECK_FALSE(second_disconnected);
+        CHECK(handler.accept_errors.size() == 1);
+    }
+}
+
+LUX_TEST_CASE("ssl_tcp_acceptor",
+              "disconnects clients still in the handshake when it is closed",
+              "[io][net][tcp][acceptor][ssl]")
+{
+    SECTION("Silent client doesn't keep the io_context running until ssl_handshake_timeout")
+    {
+        boost::asio::io_context io_context{};
+        test_tcp_acceptor_handler handler{};
+        const auto config = create_default_acceptor_config();
+        auto ssl_context = lux::test::net::create_ssl_server_context();
+        lux::net::ssl_tcp_acceptor acceptor{io_context.get_executor(), handler, config, ssl_context};
+
+        REQUIRE_FALSE(acceptor.listen(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        const auto endpoint = acceptor.local_endpoint();
+        REQUIRE(endpoint.has_value());
+
+        const auto silent_client = connect_plain_client(io_context, *endpoint);
+        REQUIRE(io_context.run_one_for(std::chrono::seconds{2}) == 1); // Accepts and starts the handshake
+
+        acceptor.close();
+        io_context.run_for(std::chrono::milliseconds{500});
+
+        CHECK(io_context.stopped());
         CHECK(handler.accepted_sockets.empty());
         CHECK(handler.accept_errors.empty());
     }

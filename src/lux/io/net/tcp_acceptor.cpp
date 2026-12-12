@@ -9,8 +9,12 @@
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/steady_timer.hpp>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <system_error>
 
@@ -70,6 +74,7 @@ public:
     std::error_code close()
     {
         ++generation_; // Invalidates accepts and handshakes in progress, including those already queued as completed
+        derived().on_closed();
 
         boost::system::error_code ec;
         acceptor_.cancel(ec); // first error is ignored
@@ -212,6 +217,11 @@ public:
                 std::make_unique<lux::net::tcp_inbound_socket>(lux::move(socket), make_socket_config()));
         }
     }
+
+    void on_closed()
+    {
+        // Accepted sockets are handed over right away, so there is nothing to clean up
+    }
 };
 
 tcp_acceptor::tcp_acceptor(boost::asio::any_io_executor exe,
@@ -270,6 +280,22 @@ public:
         start_handshake(lux::move(socket));
     }
 
+    // Disconnects the clients still in the handshake, which would otherwise keep their sockets and this impl alive
+    // until ssl_handshake_timeout
+    void on_closed()
+    {
+        std::deque<pending_handshake_ptr> closed_handshakes{};
+        {
+            const std::lock_guard lock{pending_handshakes_mutex_};
+            closed_handshakes.swap(pending_handshakes_);
+        }
+
+        for (const auto& pending : closed_handshakes)
+        {
+            pending->abort(std::make_error_code(std::errc::operation_canceled));
+        }
+    }
+
 private:
     // State of one accepted connection until its SSL handshake completes
     struct pending_handshake
@@ -279,15 +305,31 @@ private:
         {
         }
 
+        // Closes the socket, which completes the handshake with an error; the reason is reported in its place
+        void abort(const std::error_code& reason)
+        {
+            if (abort_reason)
+            {
+                return; // Already aborted
+            }
+
+            abort_reason = reason;
+            boost::system::error_code ignored_ec{};
+            stream.lowest_layer().close(ignored_ec);
+        }
+
         boost::asio::ssl::stream<boost::asio::ip::tcp::socket> stream;
         boost::asio::steady_timer timer;
-        bool timed_out{false};
+        std::error_code abort_reason{};
     };
+
+    using pending_handshake_ptr = std::shared_ptr<pending_handshake>;
 
 private:
     void start_handshake(boost::asio::ip::tcp::socket&& socket)
     {
         const auto pending = std::make_shared<pending_handshake>(lux::move(socket), ssl_context_);
+        add_pending_handshake(pending);
 
         // The timer holds only a weak reference, so it does not keep the pending handshake alive
         pending->timer.expires_after(config_.ssl_handshake_timeout);
@@ -304,23 +346,50 @@ private:
                     return;
                 }
 
-                // Closing the socket completes the pending handshake with an error
-                locked_pending->timed_out = true;
-                boost::system::error_code ignored_ec{};
-                locked_pending->stream.lowest_layer().close(ignored_ec);
+                locked_pending->abort(std::make_error_code(std::errc::timed_out));
             });
 
         pending->stream.async_handshake(
             boost::asio::ssl::stream_base::server,
             [self = shared_from_base(), pending, generation = current_generation()](
-                const boost::system::error_code& ec) { self->on_handshake_completed(ec, *pending, generation); });
+                const boost::system::error_code& ec) { self->on_handshake_completed(ec, pending, generation); });
+    }
+
+    // Makes room by disconnecting the oldest handshakes instead of refusing new clients: a genuine handshake is short,
+    // so the oldest one most likely belongs to a client that will never finish it
+    void add_pending_handshake(const pending_handshake_ptr& pending)
+    {
+        const auto limit = std::max(config_.max_pending_ssl_handshakes, std::size_t{1});
+
+        pending_handshake_ptr oldest{};
+        {
+            const std::lock_guard lock{pending_handshakes_mutex_};
+            if (pending_handshakes_.size() >= limit)
+            {
+                oldest = lux::move(pending_handshakes_.front());
+                pending_handshakes_.pop_front();
+            }
+            pending_handshakes_.push_back(pending);
+        }
+
+        if (oldest)
+        {
+            oldest->abort(std::make_error_code(std::errc::connection_aborted));
+        }
+    }
+
+    void remove_pending_handshake(const pending_handshake_ptr& pending)
+    {
+        const std::lock_guard lock{pending_handshakes_mutex_};
+        std::erase(pending_handshakes_, pending); // Already gone if it was aborted to make room or by a close
     }
 
     void on_handshake_completed(const boost::system::error_code& ec,
-                                pending_handshake& pending,
+                                const pending_handshake_ptr& pending,
                                 const std::uint64_t generation)
     {
-        pending.timer.cancel();
+        remove_pending_handshake(pending);
+        pending->timer.cancel();
 
         if (generation != current_generation())
         {
@@ -328,13 +397,12 @@ private:
             return;
         }
 
-        // A timeout that fired while a successful handshake was queued has already closed the socket
-        if (ec || pending.timed_out)
+        // An abort that came while a successful handshake was queued has already closed the socket
+        if (ec || pending->abort_reason)
         {
             if (handler_)
             {
-                handler_->on_accept_error(pending.timed_out ? std::make_error_code(std::errc::timed_out)
-                                                            : std::error_code{ec});
+                handler_->on_accept_error(pending->abort_reason ? pending->abort_reason : std::error_code{ec});
             }
 
             return;
@@ -343,12 +411,15 @@ private:
         if (handler_)
         {
             handler_->on_accepted(
-                std::make_unique<lux::net::ssl_tcp_inbound_socket>(lux::move(pending.stream), make_socket_config()));
+                std::make_unique<lux::net::ssl_tcp_inbound_socket>(lux::move(pending->stream), make_socket_config()));
         }
     }
 
 private:
     lux::net::base::ssl_context& ssl_context_;
+
+    std::mutex pending_handshakes_mutex_; // Handshakes can complete on any thread that runs the io_context
+    std::deque<pending_handshake_ptr> pending_handshakes_; // Oldest first
 };
 
 ssl_tcp_acceptor::ssl_tcp_acceptor(boost::asio::any_io_executor exe,
