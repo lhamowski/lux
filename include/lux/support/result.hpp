@@ -90,6 +90,14 @@ inline constexpr auto err(std::string message)
     return std::unexpected<lux::error_message>{lux::move(message)};
 }
 
+/**
+ * @brief Passes an existing error on, keeping its message as it is.
+ */
+inline auto err(lux::error_message message)
+{
+    return std::unexpected<lux::error_message>{lux::move(message)};
+}
+
 } // namespace lux
 
 namespace std {

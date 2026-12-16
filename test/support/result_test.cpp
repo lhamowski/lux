@@ -1,8 +1,11 @@
 ﻿#include "test_case.hpp"
 
+#include <lux/support/move.hpp>
 #include <lux/support/result.hpp>
 
 #include <catch2/catch_all.hpp>
+
+#include <string>
 
 LUX_TEST_CASE("result", "represents success or error with optional value", "[result][support]")
 {
@@ -31,6 +34,28 @@ LUX_TEST_CASE("result", "represents success or error with optional value", "[res
         lux::status res = lux::err("Failed with code: {}", 404);
         REQUIRE_FALSE(res.has_value());
         CHECK(res.error().str() == "Failed with code: 404\n");
+    }
+
+    SECTION("Error passed on twice keeps the original message")
+    {
+        const lux::status inner = lux::err("Cannot read (error={})", 5);
+        REQUIRE_FALSE(inner.has_value());
+
+        lux::result<int> middle = lux::err(inner.error());
+        REQUIRE_FALSE(middle.has_value());
+        CHECK(middle.error().str() == "Cannot read (error=5)\n");
+
+        const lux::status outer = lux::err(lux::move(middle.error()));
+        REQUIRE_FALSE(outer.has_value());
+        CHECK(outer.error().str() == "Cannot read (error=5)\n");
+    }
+
+    SECTION("Status with error message from a string")
+    {
+        const std::string message{"Operation failed"};
+        const lux::status res = lux::err(message);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().str() == "Operation failed\n");
     }
 
     SECTION("Result with ok() helper")
