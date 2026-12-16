@@ -1,19 +1,45 @@
 #ifdef _WIN32
-// std::getenv may generate warnings about unsafe functions
+// _wgetenv may generate warnings about unsafe functions
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 
 #include <lux/support/path.hpp>
 
 #include <cstdlib>
+#include <stdexcept>
 
 namespace lux {
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+namespace {
+
+// The XDG Base Directory Specification has an empty variable count as unset and a relative path be ignored
+std::filesystem::path xdg_base_path(const char* variable, const std::filesystem::path& default_in_home)
+{
+    if (const char* value = std::getenv(variable))
+    {
+        const std::filesystem::path base_path{value};
+        if (base_path.is_absolute())
+        {
+            return base_path;
+        }
+    }
+
+    if (const char* home = std::getenv("HOME"))
+    {
+        return std::filesystem::path(home) / default_in_home;
+    }
+    throw std::runtime_error("HOME environment variable is not set.");
+}
+
+} // namespace
+#endif
 
 std::filesystem::path app_data_path(const std::string& app_name)
 {
 #ifdef _WIN32
-    // On Windows, use the APPDATA environment variable
-    if (const char* appdata = std::getenv("APPDATA"))
+    // Read the wide value: std::getenv loses the characters that the system's code page lacks
+    if (const wchar_t* appdata = _wgetenv(L"APPDATA"))
     {
         return std::filesystem::path(appdata) / app_name;
     }
@@ -32,23 +58,7 @@ std::filesystem::path app_data_path(const std::string& app_name)
         throw std::runtime_error("HOME environment variable is not set.");
     }
 #else
-    // Check if XDG_DATA_HOME is set, otherwise use the default path
-    if (const char* xdg_data_home = std::getenv("XDG_DATA_HOME"))
-    {
-        return std::filesystem::path(xdg_data_home) / app_name;
-    }
-    else
-    {
-        // If XDG_DATA_HOME is not set, use the default path
-        if (const char* home = std::getenv("HOME"))
-        {
-            return std::filesystem::path(home) / ".local" / "share" / app_name;
-        }
-        else
-        {
-            throw std::runtime_error("HOME environment variable is not set.");
-        }
-    }
+    return xdg_base_path("XDG_DATA_HOME", ".local/share") / app_name;
 #endif
 }
 
