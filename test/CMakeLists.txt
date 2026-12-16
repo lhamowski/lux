@@ -9,6 +9,7 @@ cflex_add_executable(lux-test SOURCES
     support/enum_test.cpp
     support/exception_test.cpp
     support/expiring_ref_test.cpp
+    support/file_test.cpp
     support/finally_test.cpp
     support/lifetime_guard_test.cpp
     support/move_test.cpp

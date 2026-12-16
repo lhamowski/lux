@@ -15,6 +15,7 @@ cflex_add_library(lux SOURCES
 	${lux_include_files_dir}/support/enum.hpp
 	${lux_include_files_dir}/support/exception.hpp
 	${lux_include_files_dir}/support/expiring_ref.hpp
+	${lux_include_files_dir}/support/file.hpp ${lux_source_files_dir}/support/file.cpp
 	${lux_include_files_dir}/support/finally.hpp
 	${lux_include_files_dir}/support/hash.hpp
 	${lux_include_files_dir}/support/lifetime_guard.hpp
