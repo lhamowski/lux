@@ -49,5 +49,7 @@ cflex_set_linker_flags(
     BUILD_TYPES Release
     GLOBAL
         /DEBUG # Generate debug information in PDB format
-        /INCREMENTAL:NO # Disable incremental linking 
+        /INCREMENTAL:NO # Disable incremental linking
+        /OPT:REF # Remove unreferenced functions and data, which /DEBUG otherwise keeps
+        /OPT:ICF # Fold identical functions and data, which /DEBUG otherwise turns off
 )

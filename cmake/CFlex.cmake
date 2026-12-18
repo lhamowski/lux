@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.13 FATAL_ERROR)
 
-set(CFLEX_VERSION 0.1.0)
+set(CFLEX_VERSION 0.2.0)
 
 macro(cflex_message mode)
     message(${mode} "CFlex: ${ARGN}")
@@ -46,6 +46,19 @@ macro(_cflex_list_to_string list)
     string(REPLACE ";" " " ${list} "${${list}}")
 endmacro()
 
+# Target flags are stored in global properties rather than in the cache.
+# Global properties are not persisted between CMake runs, so removing a
+# cflex_set_* call (or changing its scope) takes effect on the next configure.
+function(_cflex_get_stored_flags out_var name)
+    get_property(is_set GLOBAL PROPERTY "${name}" SET)
+    if(is_set)
+        get_property(value GLOBAL PROPERTY "${name}")
+        set(${out_var} "${value}" PARENT_SCOPE)
+    else()
+        unset(${out_var} PARENT_SCOPE)
+    endif()
+endfunction()
+
 macro(_cflex_set_build_options flag_name)
     set(multi_value_args PUBLIC PRIVATE INTERFACE GLOBAL)
     set(one_value_arg BUILD_TYPE)
@@ -58,7 +71,6 @@ macro(_cflex_set_build_options flag_name)
     )
 
     string(TOUPPER "${arg_BUILD_TYPE}" build_type_upper)
-    _cflex_list_to_string(arg_GLOBAL)
 
     # Generate a unique flag name based on the project hash and project name
     _cflex_get_unique_project_id(project_id)
@@ -74,18 +86,17 @@ macro(_cflex_set_build_options flag_name)
             else()
                 set(var_name "CFLEX_${internal_flag_name}_${scope}")
             endif()
-            set(${var_name}
-                ${arg_${scope}}
-                CACHE STRING
-                "${flag_name} for ${build_type_upper} (${scope})"
-                FORCE
-            )
-            mark_as_advanced(${var_name})
+            set_property(GLOBAL PROPERTY "${var_name}" ${arg_${scope}})
         endif()
     endforeach()
 
-    # Apply GLOBAL flags (overwrite existing values)
+    # Apply GLOBAL flags (overwrite existing values).
+    # Only when GLOBAL was actually passed: cmake_parse_arguments leaves
+    # arg_GLOBAL undefined otherwise, so the list-to-string conversion must
+    # happen inside this branch (doing it earlier would define arg_GLOBAL as ""
+    # and wipe CMAKE_<LANG>_FLAGS[_<CONFIG>] on every call).
     if(DEFINED arg_GLOBAL)
+        _cflex_list_to_string(arg_GLOBAL)
         if(build_type_upper)
             set(var_name "CMAKE_${flag_name}_${build_type_upper}")
         else()
@@ -106,12 +117,23 @@ macro(_cflex_dispatch_build_options flag_name)
 
     cmake_parse_arguments(arg "" "" "${multi_value_args}" ${ARGN})
 
+    # Forward only the parsed scope values, not the raw ARGN. The inner parser
+    # does not know BUILD_TYPES, so forwarding ARGN would make it swallow
+    # "BUILD_TYPES <types>..." as flags whenever it follows a scope keyword
+    # (e.g. PRIVATE -Wall BUILD_TYPES Debug).
+    set(scope_args "")
+    foreach(scope IN ITEMS PUBLIC PRIVATE INTERFACE GLOBAL)
+        if(DEFINED arg_${scope})
+            list(APPEND scope_args ${scope} ${arg_${scope}})
+        endif()
+    endforeach()
+
     # Apply flags for each build type if specified, otherwise apply to all build types
     if(NOT arg_BUILD_TYPES)
-        _cflex_set_build_options(${flag_name} ${ARGN})
+        _cflex_set_build_options(${flag_name} ${scope_args})
     else()
         foreach(build_type IN ITEMS ${arg_BUILD_TYPES})
-            _cflex_set_build_options(${flag_name} BUILD_TYPE ${build_type} ${ARGN})
+            _cflex_set_build_options(${flag_name} BUILD_TYPE ${build_type} ${scope_args})
         endforeach()
     endif()
 endmacro()
@@ -152,15 +174,17 @@ endfunction()
 #   [GLOBAL <flags>...]
 # )
 #
-#   Set linker flags for all target types (module, shared, static):
+#   Set linker flags for all linked target types (executable, shared, module):
 #     - PUBLIC, PRIVATE, INTERFACE: Target-specific linker flags.
-#     - GLOBAL: Overwrites global CMake linker flags.
+#     - GLOBAL: Overwrites CMAKE_{EXE,SHARED,MODULE}_LINKER_FLAGS[_<CONFIG>].
 #     - BUILD_TYPE: Optional, applies flags only for the specified build type.
+#   Static libraries are intentionally not included: they are created by the
+#   archiver (ar, lib.exe), not the linker, so linker flags such as -Wl,...
+#   would break them. Use cflex_set_static_linker_flags for archiver flags.
 function(cflex_set_linker_flags)
     cflex_set_exe_linker_flags(${ARGN})
     cflex_set_module_linker_flags(${ARGN})
     cflex_set_shared_linker_flags(${ARGN})
-    cflex_set_static_linker_flags(${ARGN})
 endfunction()
 
 # cflex_set_exe_linker_flags(
@@ -173,10 +197,10 @@ endfunction()
 #
 #   Set linker flags for executable targets:
 #     - PUBLIC, PRIVATE, INTERFACE: Target-specific linker flags.
-#     - GLOBAL: Overwrites global CMake linker flags.
+#     - GLOBAL: Overwrites CMAKE_EXE_LINKER_FLAGS[_<CONFIG>].
 #     - BUILD_TYPE: Optional, applies flags only for the specified build type.
 function(cflex_set_exe_linker_flags)
-    _cflex_dispatch_build_options("EXE_LINK_OPTIONS" ${ARGN})
+    _cflex_dispatch_build_options("EXE_LINKER_FLAGS" ${ARGN})
 endfunction()
 
 # cflex_set_module_linker_flags(
@@ -189,10 +213,10 @@ endfunction()
 #
 #   Set linker flags for module targets:
 #     * PUBLIC, PRIVATE, INTERFACE: Target-specific linker flags.
-#     * GLOBAL: Overwrites global CMake linker flags.
+#     * GLOBAL: Overwrites CMAKE_MODULE_LINKER_FLAGS[_<CONFIG>].
 #     * BUILD_TYPE: Optional, applies flags only for the specified build type.
 function(cflex_set_module_linker_flags)
-    _cflex_dispatch_build_options("MODULE_LINK_OPTIONS" ${ARGN})
+    _cflex_dispatch_build_options("MODULE_LINKER_FLAGS" ${ARGN})
 endfunction()
 
 # cflex_set_shared_linker_flags(
@@ -205,10 +229,10 @@ endfunction()
 #
 #   Set linker flags for shared library targets:
 #     * PUBLIC, PRIVATE, INTERFACE: Target-specific linker flags.
-#     * GLOBAL: Overwrites global CMake linker flags.
+#     * GLOBAL: Overwrites CMAKE_SHARED_LINKER_FLAGS[_<CONFIG>].
 #     * BUILD_TYPE: Optional, applies flags only for the specified build type.
 function(cflex_set_shared_linker_flags)
-    _cflex_dispatch_build_options("SHARED_LINK_OPTIONS" ${ARGN})
+    _cflex_dispatch_build_options("SHARED_LINKER_FLAGS" ${ARGN})
 endfunction()
 
 # cflex_set_static_linker_flags(
@@ -221,16 +245,47 @@ endfunction()
 #
 #   Set linker flags for static library targets:
 #     - PUBLIC, PRIVATE, INTERFACE: Target-specific linker flags.
-#     - GLOBAL: Overwrites global CMake linker flags.
+#     - GLOBAL: Overwrites CMAKE_STATIC_LINKER_FLAGS[_<CONFIG>] (passed to the archiver).
 #     - BUILD_TYPE: Optional, applies flags only for the specified build type.
 function(cflex_set_static_linker_flags)
-    _cflex_dispatch_build_options("STATIC_LINK_OPTIONS" ${ARGN})
+    _cflex_dispatch_build_options("STATIC_LINKER_FLAGS" ${ARGN})
+endfunction()
+
+# Apply the stored C, C++ and linker flags of <stored_scope> (optionally for a
+# build type) to <target> using <target_scope>. An empty <link_type> skips
+# linker flags.
+function(_cflex_apply_stored_flags target target_scope stored_scope link_type build_type_upper)
+    _cflex_get_unique_project_id(project_id)
+    if(build_type_upper)
+        set(suffix "_${build_type_upper}_${stored_scope}")
+    else()
+        set(suffix "_${stored_scope}")
+    endif()
+
+    _cflex_get_stored_flags(_cflex_flags "CFLEX_${project_id}_C_FLAGS${suffix}")
+    if(DEFINED _cflex_flags)
+        target_compile_options(${target} ${target_scope} $<$<COMPILE_LANGUAGE:C>:${_cflex_flags}>)
+    endif()
+
+    _cflex_get_stored_flags(_cflex_flags "CFLEX_${project_id}_CXX_FLAGS${suffix}")
+    if(DEFINED _cflex_flags)
+        target_compile_options(${target} ${target_scope} $<$<COMPILE_LANGUAGE:CXX>:${_cflex_flags}>)
+    endif()
+
+    if(link_type)
+        _cflex_get_stored_flags(_cflex_flags "CFLEX_${project_id}_${link_type}_LINKER_FLAGS${suffix}")
+        if(DEFINED _cflex_flags)
+            target_link_options(${target} ${target_scope} ${_cflex_flags})
+        endif()
+    endif()
 endfunction()
 
 # cflex_configure_target(<target>)
 #
 #   Configure an existing target with the flags set by cflex_set_* functions.
 #   This function is automatically called by cflex_add_library and cflex_add_executable.
+#   For INTERFACE libraries, PUBLIC and INTERFACE flags are applied with the
+#   INTERFACE scope and PRIVATE flags are skipped (nothing is compiled for them).
 function(cflex_configure_target target)
     if(NOT TARGET ${target})
         cflex_message(WARNING "Target ${target} does not exist.")
@@ -260,83 +315,33 @@ function(cflex_configure_target target)
         string(TOUPPER "${CMAKE_BUILD_TYPE}" build_type_upper)
     endif()
 
-    _cflex_get_unique_project_id(project_id)
+    # INTERFACE libraries have no link step of their own, so no linker flags
+    if(target_type STREQUAL "INTERFACE")
+        set(link_type "")
+    else()
+        set(link_type "${target_type}")
+    endif()
 
     # Apply flags for each scope
     foreach(scope IN ITEMS PUBLIC PRIVATE INTERFACE)
-        # Skip PRIVATE scope for INTERFACE libraries
-        if(target_type STREQUAL "INTERFACE" AND scope STREQUAL "PRIVATE")
-            # Check if there are any PRIVATE flags defined and warn about them
-            set(c_private_flags "CFLEX_${project_id}_C_FLAGS_PRIVATE")
-            set(cxx_private_flags "CFLEX_${project_id}_CXX_FLAGS_PRIVATE")
-            set(linker_private_flags "CFLEX_${project_id}_INTERFACE_LINK_OPTIONS_PRIVATE")
-            
-            if(CMAKE_BUILD_TYPE)
-                set(c_private_flags_build "CFLEX_${project_id}_C_FLAGS_${build_type_upper}_PRIVATE")
-                set(cxx_private_flags_build "CFLEX_${project_id}_CXX_FLAGS_${build_type_upper}_PRIVATE")
-                set(linker_private_flags_build "CFLEX_${project_id}_INTERFACE_LINK_OPTIONS_${build_type_upper}_PRIVATE")
+        set(target_scope "${scope}")
+
+        # INTERFACE libraries accept only the INTERFACE scope. Nothing is
+        # compiled for them, so PRIVATE flags do not apply; PUBLIC flags are
+        # meant for consumers as well, so they are applied as INTERFACE.
+        if(target_type STREQUAL "INTERFACE")
+            if(scope STREQUAL "PRIVATE")
+                continue()
             endif()
-            
-            if(DEFINED ${c_private_flags} OR DEFINED ${cxx_private_flags} OR DEFINED ${linker_private_flags} OR 
-               (CMAKE_BUILD_TYPE AND (DEFINED ${c_private_flags_build} OR DEFINED ${cxx_private_flags_build} OR DEFINED ${linker_private_flags_build})))
-                cflex_message(WARNING "Target ${target} is an INTERFACE library, but PRIVATE flags were specified. PRIVATE flags will be ignored for INTERFACE libraries.")
-            endif()
-            continue()
+            set(target_scope "INTERFACE")
         endif()
 
-        # General C compile flags
-        set(c_compile_flags "CFLEX_${project_id}_C_FLAGS_${scope}")
-        if(DEFINED ${c_compile_flags})
-            target_compile_options(${target} ${scope} $<$<COMPILE_LANGUAGE:C>:${${c_compile_flags}}>)
-        endif()
-
-        # General C++ compile flags
-        set(cxx_compile_flags "CFLEX_${project_id}_CXX_FLAGS_${scope}")
-        if(DEFINED ${cxx_compile_flags})
-            target_compile_options(${target} ${scope} $<$<COMPILE_LANGUAGE:CXX>:${${cxx_compile_flags}}>)
-        endif()
-
-        # General linker options
-        set(linker_flags
-            "CFLEX_${project_id}_${target_type}_LINK_OPTIONS_${scope}"
-        )
-        if(DEFINED ${linker_flags})
-            target_link_options(${target} ${scope} ${${linker_flags}})
-        endif()
+        # General flags
+        _cflex_apply_stored_flags(${target} ${target_scope} ${scope} "${link_type}" "")
 
         # Build-specific flags if CMAKE_BUILD_TYPE is set
         if(CMAKE_BUILD_TYPE)
-            # Build-specific C compile flags
-            set(c_compile_flags_build
-                "CFLEX_${project_id}_C_FLAGS_${build_type_upper}_${scope}"
-            )
-            if(DEFINED ${c_compile_flags_build})
-                target_compile_options(
-                    ${target}
-                    ${scope}
-                    $<$<COMPILE_LANGUAGE:C>:${${c_compile_flags_build}}>
-                )
-            endif()
-
-            # Build-specific C++ compile flags
-            set(cxx_compile_flags_build
-                "CFLEX_${project_id}_CXX_FLAGS_${build_type_upper}_${scope}"
-            )
-            if(DEFINED ${cxx_compile_flags_build})
-                target_compile_options(
-                    ${target}
-                    ${scope}
-                    $<$<COMPILE_LANGUAGE:CXX>:${${cxx_compile_flags_build}}>
-                )
-            endif()
-
-            # Build-specific linker options
-            set(linker_flags_build
-                "CFLEX_${project_id}_${target_type}_LINK_OPTIONS_${build_type_upper}_${scope}"
-            )
-            if(DEFINED ${linker_flags_build})
-                target_link_options(${target} ${scope} ${${linker_flags_build}})
-            endif()
+            _cflex_apply_stored_flags(${target} ${target_scope} ${scope} "${link_type}" "${build_type_upper}")
         endif()
     endforeach()
 
@@ -350,8 +355,15 @@ function(cflex_configure_target target)
 
     # Log build options if enabled
     if(CFLEX_LOG_BUILD_OPTIONS)
-        get_target_property(compile_options ${target} COMPILE_OPTIONS)
-        get_target_property(link_options ${target} LINK_OPTIONS)
+        # INTERFACE libraries only carry INTERFACE_* options (and before
+        # CMake 3.19 reading COMPILE_OPTIONS from them is an error)
+        if(target_type STREQUAL "INTERFACE")
+            set(property_prefix "INTERFACE_")
+        else()
+            set(property_prefix "")
+        endif()
+        get_target_property(compile_options ${target} ${property_prefix}COMPILE_OPTIONS)
+        get_target_property(link_options ${target} ${property_prefix}LINK_OPTIONS)
         
         # Log compile options
         if(compile_options AND NOT compile_options STREQUAL "NOTFOUND")
