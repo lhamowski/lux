@@ -1,5 +1,7 @@
 #include <lux/support/file.hpp>
 
+#include <array>
+#include <cstddef>
 #include <fstream>
 #include <ios>
 #include <string>
@@ -17,6 +19,35 @@ std::string to_utf8(const std::filesystem::path& path)
 }
 
 } // namespace
+
+lux::result<std::string> read_file(const std::filesystem::path& path)
+{
+    // Linux and macOS open a directory like a file, and libc++ then reads it as an empty one
+    std::error_code error{};
+    if (std::filesystem::is_directory(path, error))
+    {
+        return lux::err("Cannot read a directory as a file (path={})", to_utf8(path));
+    }
+
+    std::ifstream file{path, std::ios::binary};
+    std::string content{};
+
+    // Up to the end instead of by the size, which is 0 for the files in /proc. read() keeps a failure in the state of
+    // the stream, while std::istreambuf_iterator lets the exception of libstdc++ through
+    std::array<char, 4096> chunk{};
+    while (file)
+    {
+        file.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        content.append(chunk.data(), static_cast<std::size_t>(file.gcount()));
+    }
+
+    // A file that did not open, or broke off, has not reached its end
+    if (!file.eof())
+    {
+        return lux::err("Cannot read the file (path={})", to_utf8(path));
+    }
+    return content;
+}
 
 lux::status write_file(const std::filesystem::path& path, std::string_view content)
 {
