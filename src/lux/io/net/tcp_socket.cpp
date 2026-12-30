@@ -919,8 +919,8 @@ public:
             const auto& hostname_endpoint = std::get<lux::net::base::hostname_endpoint>(connect_target_);
             const auto host = std::string(hostname_endpoint.host());
 
-            // Set SNI Hostname (many hosts need this to handshake successfully)
-            if (!SSL_set_tlsext_host_name(stream_->native_handle(), host.c_str()))
+            // Set SNI Hostname (many hosts need this to handshake successfully), but never to an IP address (RFC 6066)
+            if (!is_ip_address(host) && !SSL_set_tlsext_host_name(stream_->native_handle(), host.c_str()))
             {
                 boost::system::error_code ssl_ec{static_cast<int>(::ERR_get_error()),
                                                  boost::asio::error::get_ssl_category()};

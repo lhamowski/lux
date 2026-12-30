@@ -1193,6 +1193,14 @@ public:
         return acceptor_.local_endpoint().port();
     }
 
+    // The server name (SNI) that the client sent in the handshake, or none
+    std::optional<std::string> requested_server_name()
+    {
+        REQUIRE(stream_.has_value());
+        const char* const name{SSL_get_servername(stream_->native_handle(), TLSEXT_NAMETYPE_host_name)};
+        return name != nullptr ? std::optional<std::string>{name} : std::nullopt;
+    }
+
 private:
     void wait_for_close_notify()
     {
@@ -1261,6 +1269,25 @@ std::error_code connect_to_trusted_server(const lux::test::net::test_certificate
     return handler.disconnected_calls.empty() ? std::error_code{} : handler.disconnected_calls.front();
 }
 
+// Connects to a local server by the host and returns the server name that the client sent in the handshake, or none
+std::optional<std::string> server_name_sent_for(const std::string& host)
+{
+    boost::asio::io_context io_context{};
+    test_tcp_socket_handler handler{};
+    const auto config = create_default_config();
+    lux::time::timer_factory timer_factory{io_context.get_executor()};
+    auto client_ssl_ctx = lux::test::net::create_ssl_client_context();
+
+    test_ssl_server server{io_context, false};
+    lux::net::ssl_tcp_socket client_socket{io_context.get_executor(), handler, config, timer_factory, client_ssl_ctx};
+    REQUIRE_FALSE(client_socket.connect(lux::net::base::hostname_endpoint{host, server.port()}));
+
+    run_until(io_context, [&] { return handler.connected_calls > 0; }, std::chrono::seconds{5});
+    REQUIRE(handler.connected_calls == 1);
+
+    return server.requested_server_name();
+}
+
 bool is_certificate_verification_error(const std::error_code& ec)
 {
     return ec.category() == boost::asio::error::get_ssl_category() &&
@@ -1304,6 +1331,19 @@ LUX_TEST_CASE("ssl_tcp_socket", "accepts any trusted certificate when connecting
     {
         const auto certificate = lux::test::net::create_test_certificate("DNS:other.example.com");
         CHECK_FALSE(connect_to_trusted_server(certificate, std::nullopt));
+    }
+}
+
+LUX_TEST_CASE("ssl_tcp_socket", "sends the server name only when the host is a name", "[io][net][tcp][ssl]")
+{
+    SECTION("Host name is sent")
+    {
+        CHECK(server_name_sent_for("localhost") == "localhost");
+    }
+
+    SECTION("IP address is not sent")
+    {
+        CHECK_FALSE(server_name_sent_for("127.0.0.1").has_value());
     }
 }
 
