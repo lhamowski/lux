@@ -7,7 +7,10 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <openssl/x509.h>
+
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace lux::test::net {
@@ -25,14 +28,15 @@ inline boost::asio::ssl::context create_ssl_client_context()
     return ctx;
 }
 
-// Self-signed certificate for CN=localhost and its private key, both PEM-encoded
+// Self-signed certificate with CN=localhost and its private key, both PEM-encoded
 struct test_certificate
 {
     std::string certificate_pem;
     std::string private_key_pem;
 };
 
-inline test_certificate create_test_certificate()
+// The subject alternative name is written like "DNS:localhost" or "IP:127.0.0.1"
+inline test_certificate create_test_certificate(const std::optional<std::string>& subject_alt_name = std::nullopt)
 {
     EVP_PKEY* pkey = EVP_PKEY_new();
     REQUIRE(pkey != nullptr);
@@ -64,6 +68,18 @@ inline test_certificate create_test_certificate()
                                -1,
                                0);
     X509_set_issuer_name(x509, name);
+
+    if (subject_alt_name)
+    {
+        X509_EXTENSION* extension = X509V3_EXT_nconf_nid(nullptr,
+                                                         nullptr,
+                                                         NID_subject_alt_name,
+                                                         subject_alt_name->c_str());
+        REQUIRE(extension != nullptr);
+        REQUIRE(X509_set_version(x509, X509_VERSION_3));
+        REQUIRE(X509_add_ext(x509, extension, -1));
+        X509_EXTENSION_free(extension);
+    }
 
     REQUIRE(X509_sign(x509, pkey, EVP_sha256()));
 

@@ -22,6 +22,8 @@
 #include <thread>
 #include <chrono>
 #include <functional>
+#include <string>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -1150,8 +1152,10 @@ namespace {
 class test_ssl_server
 {
 public:
-    test_ssl_server(boost::asio::io_context& io_context, const bool answer_close_notify)
-        : ssl_context_{lux::test::net::create_ssl_server_context()},
+    test_ssl_server(boost::asio::io_context& io_context,
+                    const bool answer_close_notify,
+                    const lux::test::net::test_certificate& certificate = lux::test::net::create_test_certificate())
+        : ssl_context_{lux::test::net::create_ssl_server_context(certificate)},
           acceptor_{io_context, boost::asio::ip::tcp::endpoint{boost::asio::ip::make_address("127.0.0.1"), 0}},
           socket_{io_context},
           answer_close_notify_{answer_close_notify}
@@ -1226,7 +1230,82 @@ void run_until(boost::asio::io_context& io_context,
     }
 }
 
+// Connects to a local server that presents the certificate, which the client trusts, and returns the error that the
+// socket reports, or none once it is connected. Without a host it connects to the server's address.
+std::error_code connect_to_trusted_server(const lux::test::net::test_certificate& certificate,
+                                          const std::optional<std::string>& host)
+{
+    boost::asio::io_context io_context{};
+    test_tcp_socket_handler handler{};
+    const auto config = create_default_config();
+    lux::time::timer_factory timer_factory{io_context.get_executor()};
+
+    auto client_ssl_ctx = lux::test::net::create_ssl_client_context();
+    client_ssl_ctx.set_verify_mode(boost::asio::ssl::verify_peer);
+    client_ssl_ctx.add_certificate_authority(boost::asio::buffer(certificate.certificate_pem));
+
+    test_ssl_server server{io_context, false, certificate};
+    lux::net::ssl_tcp_socket client_socket{io_context.get_executor(), handler, config, timer_factory, client_ssl_ctx};
+
+    const auto connect_error = host ? client_socket.connect(lux::net::base::hostname_endpoint{*host, server.port()})
+                                    : client_socket.connect(
+                                          lux::net::base::endpoint{lux::net::base::localhost, server.port()});
+    REQUIRE_FALSE(connect_error);
+
+    run_until(
+        io_context,
+        [&] { return handler.connected_calls > 0 || !handler.disconnected_calls.empty(); },
+        std::chrono::seconds{5});
+    REQUIRE(handler.connected_calls + handler.disconnected_calls.size() == 1);
+
+    return handler.disconnected_calls.empty() ? std::error_code{} : handler.disconnected_calls.front();
+}
+
+bool is_certificate_verification_error(const std::error_code& ec)
+{
+    return ec.category() == boost::asio::error::get_ssl_category() &&
+           ERR_GET_REASON(ec.value()) == SSL_R_CERTIFICATE_VERIFY_FAILED;
+}
+
 } // namespace
+
+LUX_TEST_CASE("ssl_tcp_socket", "requires the server's certificate to be for the host", "[io][net][tcp][ssl]")
+{
+    using lux::test::net::create_test_certificate;
+
+    SECTION("Certificate for the host is accepted")
+    {
+        CHECK_FALSE(connect_to_trusted_server(create_test_certificate("DNS:localhost"), "localhost"));
+    }
+
+    SECTION("Trusted certificate for another host is rejected")
+    {
+        const auto error = connect_to_trusted_server(create_test_certificate("DNS:other.example.com"), "localhost");
+        CHECK(is_certificate_verification_error(error));
+    }
+
+    SECTION("Certificate that names the host only in its common name is rejected")
+    {
+        CHECK(is_certificate_verification_error(connect_to_trusted_server(create_test_certificate(), "localhost")));
+    }
+
+    SECTION("Host given as an IP address is checked against the addresses in the certificate")
+    {
+        CHECK_FALSE(connect_to_trusted_server(create_test_certificate("IP:127.0.0.1"), "127.0.0.1"));
+
+        const auto error = connect_to_trusted_server(create_test_certificate("IP:127.0.0.2"), "127.0.0.1");
+        CHECK(is_certificate_verification_error(error));
+    }
+}
+
+LUX_TEST_CASE("ssl_tcp_socket", "accepts any trusted certificate when connecting to an endpoint", "[io][net][tcp][ssl]")
+{
+    SECTION("Endpoint has no host name to check the certificate against")
+    {
+        const auto certificate = lux::test::net::create_test_certificate("DNS:other.example.com");
+        CHECK_FALSE(connect_to_trusted_server(certificate, std::nullopt));
+    }
+}
 
 LUX_TEST_CASE("ssl_tcp_socket", "reports disconnect only after SSL shutdown completes", "[io][net][tcp][ssl]")
 {

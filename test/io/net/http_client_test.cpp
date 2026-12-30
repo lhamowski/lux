@@ -563,6 +563,55 @@ LUX_TEST_CASE("http_client", "sends HTTPS request successfully", "[io][net][http
 }
 
 LUX_TEST_CASE("http_client",
+              "fails an HTTPS request to a server whose certificate is for another host",
+              "[io][net][http][client][ssl]")
+{
+    SECTION("Request ends with an error and never reaches the server")
+    {
+        boost::asio::io_context io_context{};
+        lux::net::socket_factory socket_factory{io_context.get_executor()};
+        lux::net::http_factory http_factory{socket_factory};
+
+        const auto certificate = lux::test::net::create_test_certificate("DNS:other.example.com");
+        auto server_ssl_context = lux::test::net::create_ssl_server_context(certificate);
+        lux::net::http_server_app app{create_default_http_server_app_config(), http_factory, server_ssl_context};
+
+        bool request_served{false};
+        app.get("/secure", [&](const auto&, auto& res) {
+            request_served = true;
+            res.ok("Secure Response");
+        });
+        REQUIRE_FALSE(app.serve(lux::net::base::endpoint{lux::net::base::localhost, 0}));
+        REQUIRE(app.local_endpoint().has_value());
+
+        auto client_ssl_context = lux::test::net::create_ssl_client_context();
+        client_ssl_context.set_verify_mode(boost::asio::ssl::verify_peer);
+        client_ssl_context.add_certificate_authority(boost::asio::buffer(certificate.certificate_pem));
+
+        const lux::net::base::hostname_endpoint destination{"localhost", app.local_endpoint()->port()};
+        lux::net::http_client client{destination,
+                                     create_default_http_client_config(),
+                                     socket_factory,
+                                     client_ssl_context};
+
+        std::optional<lux::net::base::http_request_result> result{};
+        client.request(create_get_request("/secure"), [&](const lux::net::base::http_request_result& r) {
+            result = r;
+            io_context.stop();
+        });
+        io_context.run_for(std::chrono::seconds{5});
+
+        REQUIRE(result.has_value());
+        CHECK_FALSE(result->has_value());
+        CHECK_FALSE(request_served);
+
+        app.stop();
+        io_context.restart();
+        io_context.run_for(std::chrono::milliseconds{100});
+    }
+}
+
+LUX_TEST_CASE("http_client",
               "reports synchronous connect error when no other request is queued",
               "[io][net][http][client]")
 {
@@ -620,8 +669,7 @@ LUX_TEST_CASE("http_client",
 
         std::optional<lux::net::base::http_request_result> second_result{};
         client.request(create_get_request("/b"),
-                       [&](const lux::net::base::http_request_result& r) {
-            second_result = r; });
+                       [&](const lux::net::base::http_request_result& r) { second_result = r; });
 
         // The first socket may be destroyed by now, so only the newly created one is inspected
         CHECK_FALSE(second_result.has_value());

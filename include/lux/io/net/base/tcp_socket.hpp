@@ -73,6 +73,8 @@ public:
 
     /**
      * Opens the TCP socket using a host and port.
+     * SSL only: when the SSL context verifies the peer, the server's certificate must be for the host, by a subject
+     * alternative name.
      * @param host The host endpoint to connect to.
      * @return An error code indicating success or failure.
      */

@@ -11,6 +11,7 @@
 #include <lux/support/overload.hpp>
 #include <lux/utils/memory_arena.hpp>
 
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/error.hpp>
 #include <boost/asio/ssl/stream.hpp>
@@ -21,6 +22,9 @@
 
 #include <boost/beast/core/stream_traits.hpp>
 
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
 #include <concepts>
 #include <cstring>
 #include <deque>
@@ -29,6 +33,7 @@
 #include <span>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -822,6 +827,32 @@ std::optional<lux::net::base::endpoint> tcp_socket::remote_endpoint() const
     return impl_->remote_endpoint();
 }
 
+namespace {
+
+bool is_ip_address(const std::string& host)
+{
+    boost::system::error_code ec{};
+    std::ignore = boost::asio::ip::make_address(host, ec);
+    return !ec;
+}
+
+// Makes the handshake fail unless the peer's certificate is for the host. Returns false when the host cannot be
+// checked.
+bool require_certificate_for_host(SSL& ssl, const std::string& host)
+{
+    // A certificate lists IP addresses apart from host names
+    if (is_ip_address(host))
+    {
+        return X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(&ssl), host.c_str()) == 1;
+    }
+
+    // The common name is free text, so it does not stand in for a missing host name
+    SSL_set_hostflags(&ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+    return SSL_set1_host(&ssl, host.c_str()) == 1;
+}
+
+} // namespace
+
 class ssl_tcp_socket::impl : public base_tcp_socket<ssl_tcp_socket::impl>
 {
 public:
@@ -894,6 +925,11 @@ public:
                 boost::system::error_code ssl_ec{static_cast<int>(::ERR_get_error()),
                                                  boost::asio::error::get_ssl_category()};
                 return ssl_ec;
+            }
+
+            if (!require_certificate_for_host(*stream_->native_handle(), host))
+            {
+                return std::make_error_code(std::errc::invalid_argument);
             }
         }
 
