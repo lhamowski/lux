@@ -43,44 +43,20 @@ bool write_env(const env_string& name, const std::optional<env_string>& value)
 
 } // namespace
 
-LUX_TEST_CASE("path", "creates application data directory", "[path][support]")
-{
-    SECTION("Create app data directory")
-    {
-        const std::string app_name = "TestApp";
-
-        std::optional<std::filesystem::path> app_data_path;
-        REQUIRE_NOTHROW(app_data_path.emplace(lux::app_data_path(app_name)));
-        REQUIRE(app_data_path.has_value());
-
-        // Ensure the directory does not exist before creating it
-        std::filesystem::remove_all(*app_data_path);
-        LUX_FINALLY({ std::filesystem::remove_all(*app_data_path); });
-
-        REQUIRE_NOTHROW(lux::create_app_data_directory(app_name));
-        CHECK(std::filesystem::exists(lux::app_data_path(app_name)));
-    }
-}
-
 #ifdef _WIN32
 
-LUX_TEST_CASE("path", "keeps APPDATA characters that the system code page lacks", "[path][support]")
+LUX_TEST_CASE("path", "keeps LOCALAPPDATA characters that the system code page lacks", "[path][support]")
 {
-    const auto previous_appdata = read_env(L"APPDATA");
-    LUX_FINALLY({ write_env(L"APPDATA", previous_appdata); });
+    const auto previous_local_appdata = read_env(L"LOCALAPPDATA");
+    LUX_FINALLY({ write_env(L"LOCALAPPDATA", previous_local_appdata); });
 
     // No single-byte code page has both a Cyrillic and a Polish letter
-    const auto appdata = std::filesystem::temp_directory_path() / L"lux_path_test_ЖŁ";
-    std::filesystem::remove_all(appdata);
-    LUX_FINALLY({ std::filesystem::remove_all(appdata); });
-    REQUIRE(write_env(L"APPDATA", appdata.native()));
+    const auto local_appdata = std::filesystem::temp_directory_path() / L"lux_path_test_ЖŁ";
+    REQUIRE(write_env(L"LOCALAPPDATA", local_appdata.native()));
 
-    SECTION("Path and created directory lie under the given APPDATA")
+    SECTION("Path lies under the given LOCALAPPDATA")
     {
-        CHECK(lux::app_data_path("TestApp").native() == (appdata / L"TestApp").native());
-
-        REQUIRE_NOTHROW(lux::create_app_data_directory("TestApp"));
-        CHECK(std::filesystem::is_directory(appdata / L"TestApp"));
+        CHECK(lux::app_data_path("TestApp").native() == (local_appdata / L"TestApp").native());
     }
 }
 

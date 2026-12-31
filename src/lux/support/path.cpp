@@ -39,13 +39,13 @@ std::filesystem::path app_data_path(const std::string& app_name)
 {
 #ifdef _WIN32
     // Read the wide value: std::getenv loses the characters that the system's code page lacks
-    if (const wchar_t* appdata = _wgetenv(L"APPDATA"))
+    if (const wchar_t* local_appdata = _wgetenv(L"LOCALAPPDATA"))
     {
-        return std::filesystem::path(appdata) / app_name;
+        return std::filesystem::path(local_appdata) / app_name;
     }
     else
     {
-        throw std::runtime_error("APPDATA environment variable is not set.");
+        throw std::runtime_error("LOCALAPPDATA environment variable is not set.");
     }
 #elif __APPLE__
     // On macOS, use the Library/Application Support directory
@@ -62,12 +62,4 @@ std::filesystem::path app_data_path(const std::string& app_name)
 #endif
 }
 
-void create_app_data_directory(const std::string& app_name)
-{
-    const auto app_data_dir = app_data_path(app_name);
-    if (!std::filesystem::exists(app_data_dir))
-    {
-        std::filesystem::create_directories(app_data_dir);
-    }
-}
 } // namespace lux
